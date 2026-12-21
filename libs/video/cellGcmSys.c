@@ -1131,11 +1131,12 @@ unsigned long long ps3_ms_now(void)
 static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
 static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
 static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
+static _Atomic int s_fifo_parked = 0; /* cross-thread hint: walker is parked on a JTS hole */
 static int s_report_hold_pass = 0;    /* this drain stopped on a held GET_REPORT */
 /* The park the walker is waiting on (0 = none), the `put` it saw there, and
  * since when it has stood with that put: the jump-park grace in the walker. */
 static u32 park_off, park_put;
-static unsigned long long park_since;
+static unsigned long long park_since, park_first_since;
 /* Backlog past which the drain stops honouring one-flip-per-tick and
  * catches up instead. Sized well above a frame's command list so a
  * title that keeps up never sees this path. */
@@ -1901,6 +1902,65 @@ static u32 gcm_spu_block_for_put(u32 put)
  *
  * Dropping DRAWS on a resync is survivable: a frame is lost. Dropping a FENCE
  * is not, it deadlocks the title. Sweep the skipped range first. */
+/* Sweep a skipped range [from, to) linearly, rescuing flip markers,
+ * SET_REFERENCE fences, and semaphore/back-end label writes. */
+static void gcm_rescue_range(u32 from, u32 to,
+                             unsigned* rescued_out, unsigned* labels_out)
+{
+    if (from >= to) return;
+    static rsx_state s_resync_state;   /* the sync methods do not touch it */
+    unsigned rescued = 0, labels = 0;
+    for (u32 io = from; io + 4 <= to; io += 4) {
+        const u32 ea = gcm_io2ea(io); if (!ea) break;
+        const u32 w = vm_read32(ea);
+        /* A flip marker skipped here will never be reached: execute it so
+         * the frame still presents and the guest's flip handler fires. */
+        if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
+            if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
+                gcm_set_current_display_buffer(w & 7u);
+                s_flip_pending = 1;
+                s_flip_request_count++;
+                if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
+            } else {
+                extern s32 cellGcmSetFlipCommand(u32 bufferId);
+                cellGcmSetFlipCommand(w & 0xFFu);
+            }
+            continue;
+        }
+        if (io + 8 > to) continue;
+        if ((w >> 29) != 0) continue;
+        const u32 subch = (w >> 13) & 7u;
+        const u32 count = (w >> 18) & 0x7FFu;
+        const u32 m     = w & 0x1FFCu;
+        if (m == 0x0050u && count >= 1u) {
+            u32 dea = gcm_io2ea(io + 4);
+            if (dea) { gcm_ref_push_at(vm_read32(dea), io); rescued++; }
+            continue;
+        }
+        if (subch != 0 || count == 0 || io + 4 + count * 4 > to) continue;
+        if (m == 0x64u || m == 0x6Cu || m == 0x01A4u ||
+            m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u) {
+            for (u32 i = 0; i < count; i++) {
+                const u32 dea = gcm_io2ea(io + 4 + i * 4); if (!dea) break;
+                const u32 mi = m + i * 4;
+                const u32 v = vm_read32(dea);
+                if (mi == 0x64u) s_sema_offset = v;
+                else if (mi == 0x6Cu) {
+                    atomic_thread_fence(memory_order_release);
+                    vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
+                    labels++;
+                } else if (mi == 0x01A4u || mi == 0x1D6Cu || mi == 0x1D70u || mi == 0x1D74u) {
+                    rsx_process_method(&s_resync_state, mi, v);
+                    labels += (mi == 0x1D70u || mi == 0x1D74u);
+                }
+            }
+            io += count * 4;
+        }
+    }
+    *rescued_out += rescued;
+    *labels_out  += labels;
+}
+
 static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 {
     static int n = 0;
@@ -1914,76 +1974,31 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
      * of them: the draws still arrive, with no primitive type, and are dropped
      * by the backend as prim=0. */
     u32 land = gcm_spu_block_for_put(put);
-    if (land == 0xFFFFFFFFu) land = put;
+    if (land == 0xFFFFFFFFu || (land <= *getoff && *getoff < put)) land = put;
     else { static int b = 0; if (PS3_LOG_FIRST(b, 8))
         fprintf(stderr, "[cellGcmSys] resync landing on SPU pushbuffer "
                 "0x%08X (put 0x%08X) instead of skipping to put\n", land, put); }
 
-    /* Sweep only the range still being skipped; the walker will consume the
-     * fences inside the block itself, and pushing them here too would publish
-     * every one twice. */
-    u32 from = (*getoff <= land) ? *getoff : s_last_ring_off;
-    if (from < land) {
-        unsigned rescued = 0;
-        for (u32 io = from; io + 8 <= land; io += 4) {
-            u32 ea = gcm_io2ea(io); if (!ea) continue;
-            u32 w = vm_read32(ea);
-            /* A flip marker skipped here will never be reached: count it, or
-             * every flip after it waits for the drain forever. */
-            if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER &&
-                s_fifo_flips_reached != s_fifo_flips_queued) { s_fifo_flips_reached++; continue; }
-            if ((w >> 29) != 0 || (w & 0x1FFCu) != 0x0050u) continue;
-            u32 dea = gcm_io2ea(io + 4); if (!dea) continue;
-            gcm_ref_push_at(vm_read32(dea), io);
-            rescued++;
-        }
-        /* Fences are not the only sync writes a title waits on. Walk the
-         * skipped range as a command stream (each header and its data; NOPs,
-         * flip markers and self-JUMP parks stepped over, forward JUMPs inside the range
-         * followed; stopping at anything else that is not a method header) and
-         * replay the label releases in it as well: NV406E SEMAPHORE_RELEASE
-         * (0x6C, at the offset 0x64 set) and the NV4097 back-end and
-         * texture-read releases (0x1D70/0x1D74 at the 0x1D6C offset, in the
-         * 0x01A4 context), the latter through rsx_process_method so they land
-         * exactly where the walker would have written them. inFAMOUS 2 waits
-         * on a 0x1D74 release from an SPU-filled command block; a resync that
-         * skipped it left the title waiting for the rest of the run. Draws in
-         * the range are still lost. */
-        static rsx_state s_resync_state;   /* the sync methods do not touch it */
-        unsigned labels = 0;
-        for (u32 io = from; io + 4 <= land; ) {
-            const u32 ea = gcm_io2ea(io); if (!ea) break;
-            const u32 w = vm_read32(ea), type = w >> 29;
-            if (w == 0 || (w & 0xFFFFFF00u) == GCM_FLIP_MARKER) { io += 4; continue; }   /* NOP, flip (counted above) */
-            if ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u) {   /* JUMP */
-                const u32 tgt = ((w & 3u) == 1u) ? (w & ~3u) : (w & 0x1FFFFFFCu);
-                if (tgt == io) { io += 4; continue; }   /* a park */
-                if (tgt > io && tgt < land) { io = tgt; continue; }
-                break;
-            }
-            if (type != 0 && type != 2) break;          /* CALL, RETURN, or not a header */
-            const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu, subch = (w >> 13) & 7u;
-            if (!count || io + 4 + count * 4 > land) break;
-            for (u32 i = 0; i < count; i++) {
-                const u32 dea = gcm_io2ea(io + 4 + i * 4); if (!dea) break;
-                const u32 m = (type == 0) ? method + i * 4 : method, v = vm_read32(dea);
-                if (subch != 0) continue;
-                if (m == 0x64u) s_sema_offset = v;
-                else if (m == 0x6Cu) {
-                    atomic_thread_fence(memory_order_release);
-                    vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
-                    labels++;
-                } else if (m == 0x01A4u || m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u) {
-                    rsx_process_method(&s_resync_state, m, v);
-                    labels += (m == 0x1D70u || m == 0x1D74u);
-                }
-            }
-            io += 4 + count * 4;
-        }
-        if (rescued || labels) { static int m = 0; if (PS3_LOG_FIRST(m, 8))
-            fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) and %u label"
-                    " write(s) from 0x%08X..0x%08X\n", rescued, labels, from, land); }
+    /* Sweep only the skipped range. When *getoff > land (ring wrap or
+     * non-linear chunk pool jump), rescue only the remainder of *getoff's
+     * current 32KB segment plus the head of land's segment — never scan
+     * megabytes of stale unrelated chunks in between. */
+    unsigned rescued = 0, labels = 0;
+    if (*getoff <= land) {
+        gcm_rescue_range(*getoff, land, &rescued, &labels);
+    } else {
+        u32 seg_end = (*getoff + 0x8000u) & ~0x7FFFu;
+        if (seg_end <= *getoff) seg_end = *getoff + 0x8000u;
+        if (s_config.ioSize && seg_end > s_config.ioSize) seg_end = s_config.ioSize;
+        gcm_rescue_range(*getoff, seg_end, &rescued, &labels);
+        u32 land_seg = land & ~0x7FFFu;
+        if (land_seg < 0x1000u) land_seg = 0x1000u;
+        if (land_seg < land)
+            gcm_rescue_range(land_seg, land, &rescued, &labels);
     }
+    if (rescued || labels) { static int m = 0; if (PS3_LOG_FIRST(m, 8))
+        fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) and %u label"
+                " write(s) from 0x%08X..0x%08X\n", rescued, labels, *getoff, land); }
     *getoff = land;
 }
 
@@ -2136,6 +2151,16 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
     if (ev) WaitForSingleObject(ev, ms);
     else    Sleep(ms);
+}
+
+int cellGcm_fifo_is_parked(void)
+{
+    return atomic_load_explicit(&s_fifo_parked, memory_order_relaxed);
+}
+
+void cellGcm_fifo_kick_notify(void)
+{
+    gcm_walker_wake();
 }
 
 
@@ -2346,7 +2371,7 @@ static int gcm_word_diag(void)
     if (on < 0)
         on = (getenv("GCM_SUBCH7") || getenv("GCM_OBJDBG") || getenv("GCM_SUBCH_GATE") || getenv("GCM_WORD_STATS") ||
               getenv("GCM_VAL_WATCH") || getenv("GCM_METHOD_HIST") || getenv("RSX_LIVE_FEED_DBG") ||
-              rsx_live_draw_enabled() || rsx_draw_engine_enabled()) ? 1 : 0;
+              rsx_live_draw_enabled()) ? 1 : 0;
     return on;
 }
 
@@ -2361,6 +2386,8 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
      * for NV406E RELEASE. */
     if ((m == 0x1D70u || m == 0x1D74u) && !gcm_get_eq_put())
         vm_write32(GCM_CONTROL_GUEST_ADDR + 4, end_off);
+    if (m == 0x1D70u || m == 0x1D74u || m == 0x50u)
+        rsx_draw_engine_sync_main_surfaces();
     /* #466: rsx_state feeds only the legacy vtable backend. With the draw
      * engine up and no vtable registered, the state it builds is never read,
      * so only the methods with effects outside it are worth handing over.
@@ -2472,6 +2499,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
     const int wdiag = gcm_word_diag();
+    static int s_draw_eng = -1;
+    if (s_draw_eng < 0) s_draw_eng = rsx_draw_engine_enabled();
+    const int draw_eng = s_draw_eng;
     /* rsx_state feeds only the legacy vtable backend. With the draw engine
      * up and no vtable registered, the state it builds is never read, and the
      * only methods worth handing it are the ones with effects outside it
@@ -2675,8 +2705,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * commands the title was about to link in. */
         u32 jump_tgt = 0;
         const int is_jump = gcm_fifo_jump_target(w, &jump_tgt);
-        if (park_off && (s_fifo_getoff != park_off || !is_jump || jump_tgt != park_off))
+        if (park_off && (s_fifo_getoff != park_off || !is_jump || jump_tgt != park_off)) {
             park_off = 0;
+            atomic_store_explicit(&s_fifo_parked, 0, memory_order_relaxed);
+        }
 
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
@@ -2766,16 +2798,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   if (put != s_fifo_getoff) {
                       extern unsigned long long ps3_ms_now(void);
                       const unsigned long long now = ps3_ms_now();
-                      if (park_off != s_fifo_getoff || park_put != put) {
-                          park_off = s_fifo_getoff; park_put = put; park_since = now;
-                      } else if (now - park_since >= gcm_park_grace_ms() &&
-                                 /* Read the park again before giving up on it.
-                                  * An SPU job that fills a command-buffer hole
-                                  * (Edge geometry reserves them as self-JUMPs)
-                                  * can land between this pass's read and the
-                                  * resync, which would then jump over the
-                                  * commands it just wrote. */
-                                 vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
+                      if (park_off != s_fifo_getoff) {
+                          park_off = s_fifo_getoff; park_put = put;
+                          park_since = now; park_first_since = now;
+                      } else if (park_put != put) {
+                          park_put = put; park_since = now;
+                      }
+                      const unsigned long long grace = gcm_park_grace_ms();
+                      if ((now - park_since >= grace || now - park_first_since >= grace * 4ull) &&
+                          /* Read the park again before giving up on it.
+                           * An SPU job that fills a command-buffer hole
+                           * (Edge geometry reserves them as self-JUMPs)
+                           * can land between this pass's read and the
+                           * resync, which would then jump over the
+                           * commands it just wrote. */
+                          vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                           park_off = 0;
                           gcm_fifo_dump_around(s_fifo_getoff);
                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
@@ -2783,6 +2820,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   }
                   why = "parked";
                   s_park_pass = 1;
+                  atomic_store_explicit(&s_fifo_parked, 1, memory_order_relaxed);
                   break;
               }
               if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
@@ -2864,6 +2902,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     }
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
+                        rsx_draw_engine_sync_main_surfaces();
                         /* The RSX has fetched past a RELEASE before its
                          * semaphore write lands, so a guest that sees the
                          * label must also see `get` past the command. `get`
@@ -2926,14 +2965,25 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
-                    if (type == 0 && rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
-                        s_fifo_getoff += 4 + count * 4;
+                    const u32 end_off = s_fifo_getoff + 4 + count * 4;
+                    if (!draw_eng && type == 0 && rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
+                        s_fifo_getoff = end_off;
                         continue;
                     }
-                    for (u32 i = 0; i < count; i++)
-                        gcm_3d_method(&s_state, type == 0 ? method + i * 4 : method,
-                                      vm_read32(dea + i * 4), legacy_state_live, s_fifo_getoff + 4 + count * 4);
-                    s_fifo_getoff += 4 + count * 4;
+                    if (draw_eng) {
+                        const u32 sc_bits = subch << 13;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 cm = (type == 0) ? (method + i * 4) : method;
+                            const u32 val = vm_read32(dea + i * 4);
+                            rsx_draw_engine_method(sc_bits | cm, val);
+                            gcm_3d_method(&s_state, cm, val, legacy_state_live, end_off);
+                        }
+                    } else {
+                        for (u32 i = 0; i < count; i++)
+                            gcm_3d_method(&s_state, type == 0 ? method + i * 4 : method,
+                                          vm_read32(dea + i * 4), legacy_state_live, end_off);
+                    }
+                    s_fifo_getoff = end_off;
                     continue;
                 }
             }
@@ -3052,12 +3102,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                       } } }
 
                 /* And into the platform-neutral register-file draw engine,
-                 * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
+                 * which is the macOS/Vulkan path under PS3RECOMP_RSX_ENGINE=dispatch.
                  * It wants the raw method with its subchannel bits for the
                  * same reason the live engine does, and masks them itself. */
-                if (wdiag) { static int eng = -1;
-                  if (eng < 0) eng = rsx_draw_engine_enabled();
-                  if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
+                if (draw_eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea));
 
                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
                  * for any run, live engine or not, so the method stream and the
@@ -4631,7 +4679,9 @@ u32 cellGcmGetVBlankCount(void)
 CellGcmTileInfo* cellGcmGetTileInfo(u8 index)
 {
     if (index >= CELL_GCM_MAX_TILE_COUNT) {
-        printf("[cellGcmSys] WARNING: GetTileInfo index %u out of range\n", index);
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 4) || ps3_log_verbose())
+            printf("[cellGcmSys] WARNING: GetTileInfo index %u out of range\n", index);
         return NULL;
     }
     return &s_tiles[index];

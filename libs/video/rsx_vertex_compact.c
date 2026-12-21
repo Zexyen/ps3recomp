@@ -5,33 +5,102 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE4_1__) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
-static float rsx_compact_be_f32(const u8* p)
+static inline float rsx_compact_be_f32(const u8* p)
 {
-    const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
-                  ((u32)p[2] << 8) | (u32)p[3];
+    u32 w;
+    memcpy(&w, p, sizeof(w));
+#if defined(__GNUC__) || defined(__clang__)
+    w = __builtin_bswap32(w);
+#else
+    w = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+#endif
     float f;
     memcpy(&f, &w, sizeof(f));
     return f;
 }
 
-static float rsx_compact_be_f16(const u8* p)
+static float s_rsx_f16_lut[65536];
+static int   s_rsx_f16_lut_ready;
+
+static void rsx_compact_init_f16_lut(void)
 {
-    const u16 h = (u16)((p[0] << 8) | p[1]);
-    const u32 sign = (u32)(h >> 15) << 31;
-    const u32 exp = (h >> 10) & 0x1F;
-    const u32 man = h & 0x3FF;
-    u32 out;
-    if (exp == 0)
-        out = sign;
-    else if (exp == 31)
-        out = sign | 0x7F800000u | (man << 13);
-    else
-        out = sign | ((exp + 112) << 23) | (man << 13);
-    float f;
-    memcpy(&f, &out, sizeof(f));
-    return f;
+    for (u32 h = 0; h < 65536u; h++) {
+        const u32 sign = (h >> 15) << 31;
+        const u32 exp = (h >> 10) & 0x1Fu;
+        const u32 man = h & 0x3FFu;
+        u32 out;
+        if (exp == 0)
+            out = sign;
+        else if (exp == 31)
+            out = sign | 0x7F800000u | (man << 13);
+        else
+            out = sign | ((exp + 112u) << 23) | (man << 13);
+        memcpy(&s_rsx_f16_lut[h], &out, sizeof(float));
+    }
+    s_rsx_f16_lut_ready = 1;
 }
+
+static inline float rsx_compact_be_f16(const u8* p)
+{
+    if (!s_rsx_f16_lut_ready) rsx_compact_init_f16_lut();
+    const u16 h = (u16)((p[0] << 8) | p[1]);
+    return s_rsx_f16_lut[h];
+}
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+static int rsx_has_f16c(void)
+{
+    static int s_f16c = -1;
+    if (__builtin_expect(s_f16c < 0, 0))
+        s_f16c = __builtin_cpu_supports("f16c") ? 1 : 0;
+    return s_f16c;
+}
+__attribute__((target("ssse3,sse4.1,avx,f16c")))
+static void rsx_fetch_half_f16c(
+    const u8* base, u32 first, u32 fstride,
+    const rsx_vertex_ref* refs, u32 count,
+    u8* dst, u32 stride, u32 n)
+{
+    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, -1,-1,-1,-1,-1,-1,-1,-1);
+    if (n == 2u) {
+        for (u32 i = 0; i < count; i++, dst += stride) {
+            const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+            const u8* src = base + (u64)(el - first) * fstride;
+            u32 w; memcpy(&w, src, 4);
+            __m128i h = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)w), bswap16);
+            __m128 f = _mm_cvtph_ps(h);
+            float* v = (float*)dst;
+            _mm_storel_pi((__m64*)v, f);
+            v[2] = 0.0f;
+            v[3] = 1.0f;
+        }
+    } else if (n == 3u) {
+        for (u32 i = 0; i < count; i++, dst += stride) {
+            const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+            const u8* src = base + (u64)(el - first) * fstride;
+            u32 w0; u16 w1;
+            memcpy(&w0, src, 4); memcpy(&w1, src + 4, 2);
+            u64 q = (u64)w0 | ((u64)w1 << 32);
+            __m128i h = _mm_shuffle_epi8(_mm_cvtsi64_si128((long long)q), bswap16);
+            __m128 f = _mm_cvtph_ps(h);
+            float* v = (float*)dst;
+            _mm_storeu_ps(v, f);
+            v[3] = 1.0f;
+        }
+    } else {
+        for (u32 i = 0; i < count; i++, dst += stride) {
+            const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+            const u8* src = base + (u64)(el - first) * fstride;
+            __m128i h = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)src), bswap16);
+            _mm_storeu_ps((float*)dst, _mm_cvtph_ps(h));
+        }
+    }
+}
+#endif
 
 int rsx_vertex_decode_element(
     u32 type, u32 size, const u8* source, float out[4])
@@ -371,27 +440,262 @@ int rsx_vertex_fetch_many(
         const u32 fstride = fetch->stride;
         const u32 modulo = (plan->divider_mask >> attr) & 1u;
         const int plain = rsx_vertex_freq_plain(fetch->desc.frequency, modulo);
+        const int fast_plain = plain && !plan->inline_data;
         const u32 n = fetch->desc.size < 4 ? fetch->desc.size : 4;
         switch (type) {
         case RSX_VTX_TYPE_FLOAT:
-            RSX_FETCH_LOOP(v[c] = rsx_compact_be_f32(src + c * 4))
+            if (fast_plain && n == 3u) {
+                u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128i bswap32 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, -1,-1,-1,-1);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    __m128i lo = _mm_loadl_epi64((const __m128i*)src);
+                    u32 w2; memcpy(&w2, src + 8, 4);
+                    __m128i v3 = _mm_shuffle_epi8(_mm_insert_epi32(lo, (int)w2, 2), bswap32);
+                    float* v = (float*)dst;
+                    _mm_storeu_si128((__m128i*)v, v3);
+                    v[3] = 1.0f;
+                }
+#else
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = rsx_compact_be_f32(src);
+                    v[1] = rsx_compact_be_f32(src + 4);
+                    v[2] = rsx_compact_be_f32(src + 8);
+                    v[3] = 1.0f;
+                }
+#endif
+            } else if (fast_plain && n == 4u) {
+                u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128i bswap32 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    __m128i v4 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)src), bswap32);
+                    _mm_storeu_si128((__m128i*)dst, v4);
+                }
+#else
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = rsx_compact_be_f32(src);
+                    v[1] = rsx_compact_be_f32(src + 4);
+                    v[2] = rsx_compact_be_f32(src + 8);
+                    v[3] = rsx_compact_be_f32(src + 12);
+                }
+#endif
+            } else if (fast_plain && n == 2u) {
+                u8* dst = out + slot * 16u;
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = rsx_compact_be_f32(src);
+                    v[1] = rsx_compact_be_f32(src + 4);
+                    v[2] = 0.0f;
+                    v[3] = 1.0f;
+                }
+            } else {
+                RSX_FETCH_LOOP(v[c] = rsx_compact_be_f32(src + c * 4))
+            }
             break;
         case RSX_VTX_TYPE_HALF:
-            RSX_FETCH_LOOP(v[c] = rsx_compact_be_f16(src + c * 2))
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+            if (fast_plain && n >= 2u && rsx_has_f16c()) {
+                rsx_fetch_half_f16c(base, first, fstride, refs, count,
+                                    out + slot * 16u, stride, n);
+                break;
+            }
+#endif
+            if (!s_rsx_f16_lut_ready) rsx_compact_init_f16_lut();
+            if (fast_plain && n == 2u) {
+                u8* dst = out + slot * 16u;
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = s_rsx_f16_lut[(u16)((src[0] << 8) | src[1])];
+                    v[1] = s_rsx_f16_lut[(u16)((src[2] << 8) | src[3])];
+                    v[2] = 0.0f;
+                    v[3] = 1.0f;
+                }
+            } else if (fast_plain && n == 3u) {
+                u8* dst = out + slot * 16u;
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = s_rsx_f16_lut[(u16)((src[0] << 8) | src[1])];
+                    v[1] = s_rsx_f16_lut[(u16)((src[2] << 8) | src[3])];
+                    v[2] = s_rsx_f16_lut[(u16)((src[4] << 8) | src[5])];
+                    v[3] = 1.0f;
+                }
+            } else if (fast_plain && n == 4u) {
+                u8* dst = out + slot * 16u;
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = s_rsx_f16_lut[(u16)((src[0] << 8) | src[1])];
+                    v[1] = s_rsx_f16_lut[(u16)((src[2] << 8) | src[3])];
+                    v[2] = s_rsx_f16_lut[(u16)((src[4] << 8) | src[5])];
+                    v[3] = s_rsx_f16_lut[(u16)((src[6] << 8) | src[7])];
+                }
+            } else {
+                RSX_FETCH_LOOP(v[c] = s_rsx_f16_lut[(u16)((src[c * 2] << 8) | src[c * 2 + 1])])
+            }
             break;
         case RSX_VTX_TYPE_UNORM8:
-            RSX_FETCH_LOOP(v[c] = src[c] / 255.0f)
+            if (fast_plain && n == 4u) {
+                u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128 scale = _mm_set1_ps(1.0f / 255.0f);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    u32 w; memcpy(&w, src, 4);
+                    __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)w))), scale);
+                    _mm_storeu_ps((float*)dst, f);
+                }
+#else
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = (float)src[0] * (1.0f / 255.0f);
+                    v[1] = (float)src[1] * (1.0f / 255.0f);
+                    v[2] = (float)src[2] * (1.0f / 255.0f);
+                    v[3] = (float)src[3] * (1.0f / 255.0f);
+                }
+#endif
+            } else {
+                RSX_FETCH_LOOP(v[c] = (float)src[c] * (1.0f / 255.0f))
+            }
             break;
         case RSX_VTX_TYPE_UINT8:
-            RSX_FETCH_LOOP(v[c] = (float)src[c])
+            if (fast_plain && n == 4u) {
+                u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    u32 w; memcpy(&w, src, 4);
+                    _mm_storeu_ps((float*)dst, _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)w))));
+                }
+#else
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = (float)src[0];
+                    v[1] = (float)src[1];
+                    v[2] = (float)src[2];
+                    v[3] = (float)src[3];
+                }
+#endif
+            } else {
+                RSX_FETCH_LOOP(v[c] = (float)src[c])
+            }
             break;
         case RSX_VTX_TYPE_SNORM16:
-            RSX_FETCH_LOOP(v[c] = (s16)((src[c * 2] << 8) | src[c * 2 + 1]) / 32767.0f)
+            if (fast_plain && n == 4u) {
+                u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, -1,-1,-1,-1,-1,-1,-1,-1);
+                const __m128 scale = _mm_set1_ps(1.0f / 32767.0f);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    __m128i s = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)src), bswap16);
+                    _mm_storeu_ps((float*)dst, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(s)), scale));
+                }
+#else
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = (float)(s16)((src[0] << 8) | src[1]) * (1.0f / 32767.0f);
+                    v[1] = (float)(s16)((src[2] << 8) | src[3]) * (1.0f / 32767.0f);
+                    v[2] = (float)(s16)((src[4] << 8) | src[5]) * (1.0f / 32767.0f);
+                    v[3] = (float)(s16)((src[6] << 8) | src[7]) * (1.0f / 32767.0f);
+                }
+#endif
+            } else if (fast_plain && n == 2u) {
+                u8* dst = out + slot * 16u;
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    float* v = (float*)dst;
+                    v[0] = (float)(s16)((src[0] << 8) | src[1]) * (1.0f / 32767.0f);
+                    v[1] = (float)(s16)((src[2] << 8) | src[3]) * (1.0f / 32767.0f);
+                    v[2] = 0.0f;
+                    v[3] = 1.0f;
+                }
+            } else {
+                RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]) * (1.0f / 32767.0f))
+            }
             break;
         case RSX_VTX_TYPE_SINT16:
             RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]))
             break;
-        default:   /* RSX_VTX_TYPE_CMP32: one packed word, whatever the size */
+        case RSX_VTX_TYPE_CMP32:
+            if (fast_plain) {
+                u8* dst = out + slot * 16u;
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    u32 word;
+                    memcpy(&word, src, 4);
+#if defined(__GNUC__) || defined(__clang__)
+                    word = __builtin_bswap32(word);
+#else
+                    word = ((u32)src[0] << 24) | ((u32)src[1] << 16) | ((u32)src[2] << 8) | (u32)src[3];
+#endif
+                    const s32 x = ((s32)(word << 21)) >> 21;
+                    const s32 y = ((s32)(word << 10)) >> 21;
+                    const s32 z = ((s32)word) >> 22;
+                    float* v = (float*)dst;
+                    v[0] = (float)x * (1.0f / 1023.0f);
+                    v[1] = (float)y * (1.0f / 1023.0f);
+                    v[2] = (float)z * (1.0f / 511.0f);
+                    v[3] = 1.0f;
+                }
+            } else {
+                for (u32 i = 0; i < count; i++) {
+                    float* v = (float*)(out + (size_t)i * stride + slot * 16u);
+                    const u32 element = plain
+                        ? ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu)
+                        : rsx_vertex_element_index(refs[i].vertex_id, refs[i].base_index,
+                                                   fetch->desc.frequency, modulo);
+                    if (element - first > span) {
+                        if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v)) return 0;
+                        continue;
+                    }
+                    const u8* src = base + (u64)(element - first) * fstride;
+                    u32 word;
+                    memcpy(&word, src, 4);
+#if defined(__GNUC__) || defined(__clang__)
+                    word = __builtin_bswap32(word);
+#else
+                    word = ((u32)src[0] << 24) | ((u32)src[1] << 16) | ((u32)src[2] << 8) | (u32)src[3];
+#endif
+                    const s32 x = ((s32)(word << 21)) >> 21;
+                    const s32 y = ((s32)(word << 10)) >> 21;
+                    const s32 z = ((s32)word) >> 22;
+                    v[0] = (float)x * (1.0f / 1023.0f);
+                    v[1] = (float)y * (1.0f / 1023.0f);
+                    v[2] = (float)z * (1.0f / 511.0f);
+                    v[3] = 1.0f;
+                }
+            }
+            break;
+        default:
             for (u32 i = 0; i < count; i++)
                 if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
                         (float*)(out + (size_t)i * stride + slot * 16u)))
@@ -430,6 +734,46 @@ int rsx_vertex_remap_build(
             return 0;
         remap->occurrence_to_unique = occurrences;
         remap->occurrence_capacity = count;
+    }
+
+    /* Fast direct-indexed path for compact local vertex indices (the 99% case
+     * on Edge Geometry / standard indexed meshes): constant base_index and all
+     * vertex_ids < 8192 avoid 64-bit hash multiplies and L2 cache misses. */
+    {
+        const u32 base0 = refs[0].base_index;
+        int direct_ok = 1;
+        for (u32 i = 0; i < count; i++) {
+            if (refs[i].base_index != base0 || refs[i].vertex_id >= 8192u) {
+                direct_ok = 0;
+                break;
+            }
+        }
+        if (direct_ok) {
+            static u32 s_dir_gen[8192];
+            static u32 s_dir_val[8192];
+            static u32 s_dir_cur = 0;
+            if (++s_dir_cur == 0u) {
+                memset(s_dir_gen, 0, sizeof(s_dir_gen));
+                s_dir_cur = 1u;
+            }
+            const u32 gen = s_dir_cur;
+            u32* occ = remap->occurrence_to_unique;
+            u32 unique = 0;
+            for (u32 i = 0; i < count; i++) {
+                const u32 vid = refs[i].vertex_id;
+                if (s_dir_gen[vid] != gen) {
+                    s_dir_gen[vid] = gen;
+                    s_dir_val[vid] = unique;
+                    refs[unique].vertex_id = vid;
+                    refs[unique].base_index = base0;
+                    occ[i] = unique++;
+                } else {
+                    occ[i] = s_dir_val[vid];
+                }
+            }
+            *unique_count = unique;
+            return 1;
+        }
     }
 
     if (count > UINT_MAX / 2u)
