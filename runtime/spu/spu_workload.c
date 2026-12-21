@@ -1256,13 +1256,18 @@ static volatile uint32_t s_parked_obj[SPU_PARKED_MAX];  /* LS[0x2FD0] wait objec
  *    first-free, so it stays at the peak number of tasks parked at once. */
 static volatile int s_parked_count;
 static volatile int s_parked_hw;
-/* Monotonic 64-bit bloom filter of 128-byte lines watched by spu_taskset_line_committed
- * (registered taskset bases + parked taskset signalled lines). Rejects ~97% of
+/* Monotonic 256-bit bloom filter of 128-byte lines watched by spu_taskset_line_committed
+ * (registered taskset bases + parked taskset signalled lines). Rejects >99% of
  * unrelated PUTLLC commits in 1 load + 1 bit-test without touching s_tasksets/s_parked. */
-static volatile uint64_t s_taskset_line_bloom;
+volatile uint64_t g_spu_taskset_line_bloom[4] __attribute__((aligned(64)));
+static inline uint32_t spu_taskset_bloom_idx(uint32_t line)
+{
+    return ((line >> 7) ^ (line >> 15)) & 255u;
+}
 static inline void spu_taskset_bloom_add(uint32_t line)
 {
-    __atomic_fetch_or(&s_taskset_line_bloom, 1ull << ((line >> 7) & 63u), __ATOMIC_RELEASE);
+    uint32_t idx = spu_taskset_bloom_idx(line);
+    __atomic_fetch_or(&g_spu_taskset_line_bloom[idx >> 6], 1ull << (idx & 63u), __ATOMIC_RELEASE);
 }
 
 /* Tasks that have waited for a signal at least once: they work in rounds, a
@@ -1543,7 +1548,8 @@ void spu_taskset_register(uint32_t ea)
 
 void spu_taskset_line_committed(uint32_t line)
 {
-    if (!(__atomic_load_n(&s_taskset_line_bloom, __ATOMIC_RELAXED) & (1ull << ((line >> 7) & 63u))))
+    uint32_t bidx = spu_taskset_bloom_idx(line);
+    if (!(__atomic_load_n(&g_spu_taskset_line_bloom[bidx >> 6], __ATOMIC_RELAXED) & (1ull << (bidx & 63u))))
         return;
     /* A commit to a taskset's first line (its bitsets) may have created a
      * task: start whatever is enabled, ready or pending, and not running. */

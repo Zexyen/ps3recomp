@@ -510,47 +510,38 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
 
 u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
 {
-#define ENG_HASH_FIELD(name) hash = eng_fnv1a(&rs->name, sizeof(rs->name), hash)
     /* The alpha REFERENCE is deliberately absent: it lives in the fragment
      * constant block, so a title animating a fade must not compile a new
      * pipeline per frame. Enable and compare mode still select a variant.
-     * Every field is listed by name so struct padding can never be identity
-     * (rsx_live_draw.c:3151-3185). */
-    ENG_HASH_FIELD(alpha_test_enable);
-    ENG_HASH_FIELD(alpha_func);
-    ENG_HASH_FIELD(blend_enable);
-    ENG_HASH_FIELD(sf_rgb);
-    ENG_HASH_FIELD(df_rgb);
-    ENG_HASH_FIELD(sf_a);
-    ENG_HASH_FIELD(df_a);
-    ENG_HASH_FIELD(eq_rgb);
-    ENG_HASH_FIELD(eq_a);
-    ENG_HASH_FIELD(depth_test);
-    ENG_HASH_FIELD(depth_write);
-    ENG_HASH_FIELD(depth_func);
-    ENG_HASH_FIELD(cull_enable);
-    ENG_HASH_FIELD(cull_face);
-    ENG_HASH_FIELD(front_face);
-    ENG_HASH_FIELD(color_mask);
-    ENG_HASH_FIELD(color_mask_mrt);
-    ENG_HASH_FIELD(blend_mrt);
-    ENG_HASH_FIELD(rt_fp16);
-    ENG_HASH_FIELD(stencil_enable);
-    ENG_HASH_FIELD(stencil_two_sided);
-    ENG_HASH_FIELD(s_func);
-    ENG_HASH_FIELD(s_func_mask);
-    ENG_HASH_FIELD(s_write_mask);
-    ENG_HASH_FIELD(s_fail);
-    ENG_HASH_FIELD(s_zfail);
-    ENG_HASH_FIELD(s_zpass);
-    ENG_HASH_FIELD(bs_func);
-    ENG_HASH_FIELD(bs_fail);
-    ENG_HASH_FIELD(bs_zfail);
-    ENG_HASH_FIELD(bs_zpass);
-    ENG_HASH_FIELD(depth_bounds_test);
-    ENG_HASH_FIELD(depth_clamp);
-#undef ENG_HASH_FIELD
-    return hash;
+     * Every structural field is paired into 64-bit words explicitly by name
+     * so struct padding can never be identity, while hashing 8 bytes per
+     * multiply across two independent lanes instead of 128 serial byte steps. */
+    const u64 P = 1099511628211ull;
+    u64 h0 = hash;
+    u64 h1 = hash ^ 0x9E3779B97F4A7C15ull;
+#define ENG_MIX_PAIR(a, b, lane) \
+    lane = (lane ^ ((u64)(rs->a) | ((u64)(rs->b) << 32))) * P
+    ENG_MIX_PAIR(alpha_test_enable, alpha_func, h0);
+    ENG_MIX_PAIR(blend_enable,      sf_rgb,     h1);
+    ENG_MIX_PAIR(df_rgb,            sf_a,       h0);
+    ENG_MIX_PAIR(df_a,              eq_rgb,     h1);
+    ENG_MIX_PAIR(eq_a,              depth_test, h0);
+    ENG_MIX_PAIR(depth_write,       depth_func, h1);
+    ENG_MIX_PAIR(cull_enable,       cull_face,  h0);
+    ENG_MIX_PAIR(front_face,        color_mask, h1);
+    ENG_MIX_PAIR(color_mask_mrt,    blend_mrt,  h0);
+    ENG_MIX_PAIR(rt_fp16,           stencil_enable, h1);
+    ENG_MIX_PAIR(stencil_two_sided, s_func,     h0);
+    ENG_MIX_PAIR(s_func_mask,       s_write_mask, h1);
+    ENG_MIX_PAIR(s_fail,            s_zfail,    h0);
+    ENG_MIX_PAIR(s_zpass,           bs_func,    h1);
+    ENG_MIX_PAIR(bs_fail,           bs_zfail,   h0);
+    ENG_MIX_PAIR(bs_zpass,          depth_bounds_test, h1);
+    h0 = (h0 ^ (u64)rs->depth_clamp) * P;
+#undef ENG_MIX_PAIR
+    h0 ^= h1 ^ (h1 >> 33);
+    h0 *= P;
+    return h0;
 }
 
 /* ---- topology expansion -------------------------------------------------- */
@@ -1736,15 +1727,31 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
     const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
     if (!src) { *readable = 0; return 0; }
-    u64 hash = 1469598103934665603ull;
+    const u64 P = 1099511628211ull;
+    u64 h0 = 1469598103934665603ull;
+    u64 h1 = 1469598103934665603ull ^ 0x9E3779B97F4A7C15ull;
+    u64 h2 = 1469598103934665603ull ^ 0xBF58476D1CE4E5B9ull;
+    u64 h3 = 1469598103934665603ull ^ 0x94D049BB133111EBull;
     u32 i = 0;
-    for (; i + 8 <= span; i += 8) {
+    for (; i + 32u <= span; i += 32u) {
+        u64 w0, w1, w2, w3;
+        memcpy(&w0, src + i, 8);
+        memcpy(&w1, src + i + 8u, 8);
+        memcpy(&w2, src + i + 16u, 8);
+        memcpy(&w3, src + i + 24u, 8);
+        h0 = (h0 ^ w0) * P;
+        h1 = (h1 ^ w1) * P;
+        h2 = (h2 ^ w2) * P;
+        h3 = (h3 ^ w3) * P;
+    }
+    u64 hash = (((((h0 ^ (h1 >> 1)) * P) ^ h2) * P) ^ h3) * P;
+    for (; i + 8u <= span; i += 8u) {
         u64 word;
         memcpy(&word, src + i, sizeof(word));
         hash ^= word;
-        hash *= 1099511628211ull;
+        hash *= P;
     }
-    for (; i < span; i++) { hash ^= src[i]; hash *= 1099511628211ull; }
+    for (; i < span; i++) { hash ^= src[i]; hash *= P; }
     *readable = 1;
     return hash;
 }
@@ -3262,84 +3269,122 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     u32 plain_first = 0, plain_last = 0;
     int fused_remap_done = 0;
 
-    if (dc.n_arr == 0 && dc.n_idx == 1 && allow_remap && dc.fetch_ok && !dc.inl) {
-        const u32 first = dc.idx[0].first, count = dc.idx[0].count;
+    if (dc.n_arr == 0 && dc.n_idx >= 1 && dc.n_idx <= 64u && allow_remap && dc.fetch_ok && !dc.inl) {
         rsx_dsp_index_array ia;
         rsx_dsp_get_index_array(&g.rsx, &ia);
-        if (!ia.is_u32 && count > 1) {
+        if (!ia.is_u32) {
             const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
             const int restart_en = rsx_dsp_restart_index_enabled(&g.rsx, 0);
             const u32 restart_val = rsx_dsp_restart_index(&g.rsx);
             const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
-            const u64 start = (u64)ia.offset + (u64)first * 2u;
-            const u64 bytes = (u64)count * 2u;
-            const u8* run = NULL;
-            if (start <= 0xFFFFFFFFull && bytes <= 0xFFFFFFFFull &&
-                start + bytes <= 0x100000000ull)
-                run = eng_fetch_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
-            if (run) {
-                if (count > dc.ref_remap.occurrence_capacity) {
+            const u8* runs[64];
+            u32 total_count = 0;
+            int all_ok = 1;
+            for (u32 b = 0; b < dc.n_idx; b++) {
+                const u32 bfirst = dc.idx[b].first, bcount = dc.idx[b].count;
+                if (!bcount) { runs[b] = NULL; continue; }
+                const u64 start = (u64)ia.offset + (u64)bfirst * 2u;
+                const u64 bytes = (u64)bcount * 2u;
+                if (start > 0xFFFFFFFFull || bytes > 0xFFFFFFFFull ||
+                    start + bytes > 0x100000000ull ||
+                    (u64)total_count + bcount > 0x7FFFFFFFull) {
+                    all_ok = 0; break;
+                }
+                runs[b] = eng_fetch_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
+                if (!runs[b]) { all_ok = 0; break; }
+                total_count += bcount;
+            }
+            if (all_ok && total_count > 1u) {
+                if (total_count > dc.ref_remap.occurrence_capacity) {
                     u32* occ = (u32*)realloc(dc.ref_remap.occurrence_to_unique,
-                                             (size_t)count * sizeof(u32));
+                                             (size_t)total_count * sizeof(u32));
                     if (!occ) { dc.fetch_ok = 0; return; }
                     dc.ref_remap.occurrence_to_unique = occ;
-                    dc.ref_remap.occurrence_capacity = count;
+                    dc.ref_remap.occurrence_capacity = total_count;
                 }
-                if (!dc_reserve_refs(count)) { dc.fetch_ok = 0; return; }
-                static u32 s_u16_gen[16384];
-                static u32 s_u16_val[16384];
+                if (!dc_reserve_refs(total_count)) { dc.fetch_ok = 0; return; }
+                /* Single 64 KB packed table (high 16 bits = gen, low 16 bits = unique idx)
+                 * keeps the lookup hot in L1/L2 cache and keeps the inner remap loop
+                 * branchless on new-vs-seen vertices. */
+                static u32 s_u16_map[16384];
                 static u32 s_u16_cur = 0;
-                if (++s_u16_cur == 0u) {
-                    memset(s_u16_gen, 0, sizeof(s_u16_gen));
+                if (++s_u16_cur >= 0x10000u) {
+                    memset(s_u16_map, 0, sizeof(s_u16_map));
                     s_u16_cur = 1u;
                 }
-                const u32 gen = s_u16_cur;
+                const u32 gen_hi = s_u16_cur << 16;
+                const u64 base_hi = (u64)base_index << 32;
                 u32* occ = dc.ref_remap.occurrence_to_unique;
                 rsx_vertex_ref* refs = dc.refs;
                 u32 src_n = 0, unique = 0;
                 u32 min_vid = 0xFFFFFFFFu, max_vid = 0;
-                u32 i = 0;
+                u32 fb = 0, fi = 0;
+                int overflow = 0;
                 if (!restart_en) {
-                    for (; i < count; i++) {
-                        const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
-                        if (__builtin_expect(vid >= 16384u, 0)) break;
-                        if (s_u16_gen[vid] != gen) {
-                            s_u16_gen[vid] = gen;
-                            s_u16_val[vid] = unique;
-                            refs[unique].vertex_id = vid;
-                            refs[unique].base_index = base_index;
+                    for (u32 b = 0; b < dc.n_idx; b++) {
+                        const u8* run = runs[b];
+                        const u32 bcount = dc.idx[b].count;
+                        for (u32 i = 0; i < bcount; i++) {
+                            u16 raw16;
+                            memcpy(&raw16, run + (size_t)i * 2u, 2);
+#if defined(__GNUC__) || defined(__clang__)
+                            const u32 vid = (u32)__builtin_bswap16(raw16);
+#else
+                            const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
+#endif
+                            if (__builtin_expect(vid >= 16384u, 0)) {
+                                fb = b; fi = i; overflow = 1; break;
+                            }
+                            const u32 ent = s_u16_map[vid];
+                            const u32 is_new = ((ent & 0xFFFF0000u) != gen_hi);
+                            const u32 idx = is_new ? unique : (ent & 0xFFFFu);
+                            const u64 ref64 = base_hi | (u64)vid;
+                            memcpy(&refs[unique], &ref64, 8);
+                            s_u16_map[vid] = gen_hi | idx;
                             if (vid < min_vid) min_vid = vid;
                             if (vid > max_vid) max_vid = vid;
-                            occ[src_n++] = unique++;
-                        } else {
-                            occ[src_n++] = s_u16_val[vid];
+                            occ[src_n++] = idx;
+                            unique += is_new;
                         }
+                        if (overflow) break;
                     }
                 } else {
-                    for (; i < count; i++) {
-                        const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
-                        if (vid == restart_val) {
-                            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
-                                dc.fetch_ok = 0;
-                                return;
+                    for (u32 b = 0; b < dc.n_idx; b++) {
+                        const u8* run = runs[b];
+                        const u32 bcount = dc.idx[b].count;
+                        for (u32 i = 0; i < bcount; i++) {
+                            u16 raw16;
+                            memcpy(&raw16, run + (size_t)i * 2u, 2);
+#if defined(__GNUC__) || defined(__clang__)
+                            const u32 vid = (u32)__builtin_bswap16(raw16);
+#else
+                            const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
+#endif
+                            if (vid == restart_val) {
+                                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
+                                    dc.fetch_ok = 0;
+                                    return;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        if (__builtin_expect(vid >= 16384u, 0)) break;
-                        if (s_u16_gen[vid] != gen) {
-                            s_u16_gen[vid] = gen;
-                            s_u16_val[vid] = unique;
-                            refs[unique].vertex_id = vid;
-                            refs[unique].base_index = base_index;
+                            if (__builtin_expect(vid >= 16384u, 0)) {
+                                fb = b; fi = i; overflow = 1; break;
+                            }
+                            const u32 ent = s_u16_map[vid];
+                            const u32 is_new = ((ent & 0xFFFF0000u) != gen_hi);
+                            const u32 idx = is_new ? unique : (ent & 0xFFFFu);
+                            const u64 ref64 = base_hi | (u64)vid;
+                            memcpy(&refs[unique], &ref64, 8);
+                            s_u16_map[vid] = gen_hi | idx;
                             if (vid < min_vid) min_vid = vid;
                             if (vid > max_vid) max_vid = vid;
-                            occ[src_n++] = unique++;
-                        } else {
-                            occ[src_n++] = s_u16_val[vid];
+                            occ[src_n++] = idx;
+                            unique += is_new;
                         }
+                        if (overflow) break;
                     }
                 }
-                if (__builtin_expect(i == count, 1)) {
+                if (__builtin_expect(!overflow, 1)) {
                     dc.n_source_refs = src_n;
                     dc.n_refs = unique;
                     dc.refs_remapped = (unique < src_n);
@@ -3354,15 +3399,21 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                         }
                     }
                 } else {
-                    /* Rare fallback: restore prefix refs[0..src_n-1] backward,
-                     * push remaining run[i..count-1], and run hash remap. */
                     for (u32 k = src_n; k-- > 0;)
                         refs[k] = refs[occ[k]];
                     dc.n_refs = src_n;
-                    if (!dc_push_index_run(run + (size_t)i * 2u, count - i, 0,
+                    if (!dc_push_index_run(runs[fb] + (size_t)fi * 2u, dc.idx[fb].count - fi, 0,
                                            base_index, restart_en, restart_val)) {
                         dc.fetch_ok = 0;
                         return;
+                    }
+                    for (u32 b = fb + 1u; b < dc.n_idx; b++) {
+                        if (dc.idx[b].count &&
+                            !dc_push_index_run(runs[b], dc.idx[b].count, 0,
+                                               base_index, restart_en, restart_val)) {
+                            dc.fetch_ok = 0;
+                            return;
+                        }
                     }
                     dc.n_source_refs = dc.n_refs;
                     if (dc.n_refs > 1) {
@@ -4925,6 +4976,17 @@ void rsx_draw_engine_shutdown(void)
     g.be = be;
 }
 
+static inline u32 eng_read_be32(const u8* p)
+{
+    u32 w;
+    memcpy(&w, p, 4);
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(w);
+#else
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+#endif
+}
+
 void rsx_draw_engine_method(u32 method, u32 arg)
 {
     if (!g.ready) return;
@@ -4945,6 +5007,161 @@ void rsx_draw_engine_method(u32 method, u32 arg)
     }
     eng_texture_decode_invalidate(m, arg);
     rsx_dispatch_method(&g.rsx, m, arg);
+}
+
+void rsx_draw_engine_method_run(u32 subch_bits, u32 method,
+                                const u8* be_words, u32 count, int non_inc)
+{
+    if (!g.ready || !count) return;
+    const u32 raw0 = subch_bits | method;
+    if (raw0 < 0xE000u) {
+        const u32 m0 = method & 0x1FFCu;
+        const u32 m_end = non_inc ? m0 : (m0 + (count - 1u) * 4u);
+
+        /* Fast path 1: Transform constant upload bursts (0x1EFC + 0x1F00..0x1F7C
+         * from cellGcmSetVertexProgramConstants, or direct 0x1F00..0x1F7C). */
+        if (((m0 >= 0x1F00u && m_end <= 0x1F7Cu) ||
+             (!non_inc && m0 == 0x1EFCu && count >= 2u && m_end <= 0x1F7Cu))) {
+            static int s_const_log = -1;
+            if (__builtin_expect(s_const_log < 0, 0))
+                s_const_log = getenv("RSX_CONST_LOG") ? 1 : 0;
+            if (__builtin_expect(!s_const_log, 1)) {
+                u32 c_m0 = m0;
+                const u8* c_words = be_words;
+                u32 c_count = count;
+                if (c_m0 == 0x1EFCu) {
+                    const u32 load_id = eng_read_be32(c_words);
+                    const u32 lidx = 0x1EFCu >> 2;
+                    g.rsx.seen[lidx]++;
+                    g.rsx.regs[lidx] = load_id;
+                    c_m0 = 0x1F00u;
+                    c_words += 4u;
+                    c_count -= 1u;
+                }
+                const u32 base_slot = g.rsx.regs[0x1EFCu >> 2];
+                const u32 lo_slot = base_slot + ((c_m0 - 0x1F00u) >> 4);
+                const u32 hi_slot = base_slot + ((m_end - 0x1F00u) >> 4);
+                if (lo_slot < RSX_DSP_NUM_CONSTANTS) {
+                    const u32 clamp_hi = (hi_slot < RSX_DSP_NUM_CONSTANTS)
+                        ? (hi_slot + 1u) : RSX_DSP_NUM_CONSTANTS;
+                    if (lo_slot < g.vp_const_lo) g.vp_const_lo = lo_slot;
+                    if (clamp_hi > g.vp_const_hi) g.vp_const_hi = clamp_hi;
+                }
+                if (!non_inc) {
+                    const u32 w0 = (c_m0 - 0x1F00u) >> 2;
+                    u32 idx = c_m0 >> 2;
+                    for (u32 i = 0; i < c_count; i++, idx++) {
+                        const u32 arg = eng_read_be32(c_words + (size_t)i * 4u);
+                        g.rsx.seen[idx]++;
+                        g.rsx.regs[idx] = arg;
+                        const u32 word = w0 + i;
+                        const u32 slot = base_slot + (word >> 2);
+                        if (slot < RSX_DSP_NUM_CONSTANTS)
+                            g.rsx.constants[slot][word & 3u] = arg;
+                    }
+                } else {
+                    const u32 idx = c_m0 >> 2;
+                    const u32 word = (c_m0 - 0x1F00u) >> 2;
+                    const u32 slot = base_slot + (word >> 2);
+                    const u32 arg = eng_read_be32(c_words + (size_t)(c_count - 1u) * 4u);
+                    g.rsx.seen[idx] += c_count;
+                    g.rsx.regs[idx] = arg;
+                    if (slot < RSX_DSP_NUM_CONSTANTS)
+                        g.rsx.constants[slot][word & 3u] = arg;
+                }
+                return;
+            }
+        }
+
+        /* Fast path 2: Transform program microcode bursts (0x0B80..0x0BFC). */
+        if (m0 >= 0x0B80u && m_end <= 0x0BFCu) {
+            g.vp_gen += count;
+            u32* load = &g.rsx.regs[0x1E9Cu >> 2];
+            for (u32 i = 0; i < count; i++) {
+                const u32 cm = non_inc ? m0 : (m0 + i * 4u);
+                const u32 arg = eng_read_be32(be_words + (size_t)i * 4u);
+                const u32 idx = cm >> 2;
+                g.rsx.seen[idx]++;
+                g.rsx.regs[idx] = arg;
+                const u32 lane = ((cm - 0x0B80u) >> 2) & 3u;
+                const u32 pos = (*load) * 4u + lane;
+                if (pos < RSX_DSP_VP_WORDS)
+                    g.rsx.vp[pos] = arg;
+                if (lane == 3u)
+                    (*load)++;
+            }
+            return;
+        }
+
+        /* Fast path 3: INLINE_ARRAY (0x1818, non-incrementing) bulk copy:
+         * FIFO words are already big-endian in guest memory. */
+        if (non_inc && m0 == 0x1818u) {
+            const u32 bytes = count * 4u;
+            if (g.rsx.inline_len + bytes <= RSX_DSP_INLINE_MAX_BYTES) {
+                const u32 idx = 0x1818u >> 2;
+                g.rsx.seen[idx] += count;
+                g.rsx.regs[idx] = eng_read_be32(be_words + (size_t)(count - 1u) * 4u);
+                memcpy(g.rsx.inline_data + g.rsx.inline_len, be_words, bytes);
+                g.rsx.inline_len += bytes;
+                return;
+            }
+        }
+
+        /* Fast path 4: DRAW_INDEX_ARRAY (0x1824, non-incrementing) bursts. */
+        if (non_inc && m0 == 0x1824u) {
+            const u32 idx = 0x1824u >> 2;
+            g.rsx.seen[idx] += count;
+            u32 last_arg = 0;
+            for (u32 i = 0; i < count; i++) {
+                last_arg = eng_read_be32(be_words + (size_t)i * 4u);
+                sink_draw_index(NULL, &g.rsx,
+                                last_arg & 0xFFFFFFu, (last_arg >> 24) + 1u);
+            }
+            g.rsx.regs[idx] = last_arg;
+            return;
+        }
+
+        /* Fast path 5: DRAW_ARRAYS (0x1814, non-incrementing) bursts. */
+        if (non_inc && m0 == 0x1814u) {
+            const u32 idx = 0x1814u >> 2;
+            g.rsx.seen[idx] += count;
+            u32 last_arg = 0;
+            for (u32 i = 0; i < count; i++) {
+                last_arg = eng_read_be32(be_words + (size_t)i * 4u);
+                sink_draw_arrays(NULL, &g.rsx,
+                                 last_arg & 0xFFFFFFu, (last_arg >> 24) + 1u);
+            }
+            g.rsx.regs[idx] = last_arg;
+            return;
+        }
+
+        /* General fast loop for runs within 0..0x1FFC that don't touch VP
+         * upload windows: skip subchannel masking and VP checks per word. */
+        if (m_end <= 0x1FFCu &&
+            (m_end < 0x0B80u || m0 > 0x0BFCu) &&
+            (m_end < 0x1F00u || m0 > 0x1F7Cu)) {
+            const int maybe_tex = (m_end >= 0x1840u && m0 < 0x1C00u);
+            if (!maybe_tex) {
+                for (u32 i = 0; i < count; i++) {
+                    const u32 cm = non_inc ? m0 : (m0 + i * 4u);
+                    rsx_dispatch_method(&g.rsx, cm, eng_read_be32(be_words + (size_t)i * 4u));
+                }
+            } else {
+                for (u32 i = 0; i < count; i++) {
+                    const u32 cm = non_inc ? m0 : (m0 + i * 4u);
+                    const u32 arg = eng_read_be32(be_words + (size_t)i * 4u);
+                    eng_texture_decode_invalidate(cm, arg);
+                    rsx_dispatch_method(&g.rsx, cm, arg);
+                }
+            }
+            return;
+        }
+    }
+
+    for (u32 i = 0; i < count; i++) {
+        const u32 cm = non_inc ? method : (method + i * 4u);
+        rsx_draw_engine_method(subch_bits | cm, eng_read_be32(be_words + (size_t)i * 4u));
+    }
 }
 
 void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,

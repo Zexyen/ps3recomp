@@ -489,6 +489,8 @@ static void test_live_holder_counts(void)
     stage(&g_a, LSA_A, 0xA0, 128);
     spu_atomic(&g_a, LSA_A, LINE_E, MFC_PUTLLC_CMD);
     CHECK_EQ_U32(g_a.atomic_stat, 0);
+    CHECK(g_spu_coh_live_skips == skips + (on ? 1u : 0u));
+    skips = g_spu_coh_live_skips;
     unsigned long breaks = g_ppu_line_breaks;
     host_write(LINE_E, 1);
     CHECK(g_spu_coh_live_skips == skips + (on ? 1u : 0u));

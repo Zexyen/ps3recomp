@@ -481,6 +481,7 @@ static struct SpursInst {
     char prefix[16];
     int kernel_live, stopping, starting;
     int kick;   /* an SPU committed the request line since the coordinator last looked */
+    int has_pm_workloads; /* 0 when no enabled workload in this instance has a resolvable PM */
     SRWLOCK lock;
     CONDITION_VARIABLE wake;
     HANDLE coordinator;
@@ -514,10 +515,12 @@ static void spurs_line_committed(uint32_t line)
     for (int i = 0; i < MAX_SPURS_INST; i++) {
         struct SpursInst* si = &s_inst[i];
         const u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
-        if (!ea || (ea & ~127u) != line || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE))
+        if (!ea || (ea & ~127u) != line ||
+            !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&si->has_pm_workloads, __ATOMIC_RELAXED))
             continue;
-        __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
-        WakeAllConditionVariable(&si->wake);
+        if (!__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL))
+            WakeAllConditionVariable(&si->wake);
     }
 }
 static void spurs_commit_hook(uint32_t line)
@@ -1746,6 +1749,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
             vm_write32(spurs_ea + SPURS_WKL_ENABLED,
                        vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
             *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
+            __atomic_store_n(&si->has_pm_workloads, 1, __ATOMIC_RELEASE);
 
             /* wid out-param is guest BE */
             vm_write32((u32)(uintptr_t)wid, i);
@@ -2220,9 +2224,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         AcquireSRWLockExclusive(&s_workload_registry_lock);
         if (!kick_pass) si->pass_no++;
         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+        int found_pm = 0;
         for (u32 sn = 0; sn < si->nspus; sn++) {
             struct SpursPmSlot* slot = &si->slots[sn];
-            if (slot->busy) continue;
+            if (slot->busy) { found_pm = 1; continue; }
             const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
             for (u32 checked = 0; checked < nwid; checked++) {
                 u32 wid = si->cursor % nwid;
@@ -2237,6 +2242,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 if (!maxcont || si->active[wid] >= maxcont) continue;
                 WklPm* pm = spurs_resolve_pm(wid);
                 if (!pm) continue;
+                found_pm = 1;
                 u32 signal = vm_read16(ea + wkl_signal_off(wid));
                 u32 ready = vm_read8(ea + wkl_ready_off(wid));
                 /* The workload flag: the PPU stores 0 into it to make the
@@ -2273,6 +2279,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 break;
             }
         }
+        if (!kick_pass)
+            __atomic_store_n(&si->has_pm_workloads, found_pm, __ATOMIC_RELEASE);
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
     }
     ReleaseSRWLockExclusive(&si->lock);
@@ -2283,6 +2291,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
 {
     si->stopping = 0; si->cursor = si->pass_no = 0;
     __atomic_store_n(&si->kick, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&si->has_pm_workloads, 1, __ATOMIC_RELAXED);
     { extern void (*g_spu_line_commit_hook)(uint32_t);
       g_spu_line_commit_hook = spurs_commit_hook;
       g_rsx_main_release_hook = spurs_line_committed; }

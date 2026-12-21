@@ -36,12 +36,16 @@ extern "C" {
 /* SPU external event: lock-line reservation lost. */
 #define SPU_EVENT_LR  0x400u
 
-/* The lock-line lock. One process-wide spinlock serializing every lock-line
- * transaction, SPU and PPU alike: the SPU's GETLLAR snapshot and PUTLLC
- * compare-and-commit, and a PPU store or stwcx to a line some SPU has
- * reserved. The critical sections are two 128-byte memcpy and a memcmp. */
+/* The lock-line lock. Serializes lock-line transactions, SPU and PPU alike:
+ * the SPU's GETLLAR snapshot and PUTLLC compare-and-commit, and a PPU store or
+ * stwcx to a line some SPU has reserved. Single-line callers use the striped
+ * _ea variant so independent 128-byte lines do not contend across cores;
+ * global callers (holder registration/unregistration, multi-line spans) take
+ * all stripes in fixed order via spu_lockline_lock(). */
 void spu_lockline_lock(void);
 void spu_lockline_unlock(void);
+void spu_lockline_lock_ea(uint32_t ea);
+void spu_lockline_unlock_ea(uint32_t ea);
 
 /* Mark `ea`'s 128-byte line as SPU-reserved and remember `ctx` as a possible
  * reservation holder. Called from the SPU's GETLLAR with the lock held.
@@ -78,6 +82,10 @@ extern unsigned long g_spu_coh_live_skips;   /* notifies that skipped the walk *
  * Expects the lock-line lock held, so that the store this is reporting and the
  * reservation state it clears are seen by an SPU's PUTLLC as one transaction. */
 void spu_coh_notify_write(uint32_t ea);
+/* Combined single-line coherent store: acquires ea's lock-line stripe, writes
+ * n bytes (1..8, within one 128-byte line) to dst, notifies SPU/PPU holders,
+ * and releases the stripe in one call. */
+void spu_coh_store_notify(uint32_t ea, uint8_t* dst, const void* src, size_t n);
 /* Remove a context from the reserving set. MUST be called before a
  * transient (stack-allocated) spu_context goes out of scope. */
 void spu_coh_unregister(spu_context* ctx);

@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "ps3emu/log_first.h"
 
 #ifdef __cplusplus
@@ -63,12 +64,120 @@ void spu_lockline_lock(void)
     }
 }
 void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+void spu_lockline_lock_ea(uint32_t ea) { (void)ea; spu_lockline_lock(); }
+void spu_lockline_unlock_ea(uint32_t ea) { (void)ea; spu_lockline_unlock(); }
 #elif defined(_WIN32)
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>
 static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
 void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
 void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
+void spu_lockline_lock_ea(uint32_t ea) { (void)ea; spu_lockline_lock(); }
+void spu_lockline_unlock_ea(uint32_t ea) { (void)ea; spu_lockline_unlock(); }
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+/* Cache-line-striped atomic TTAS + futex lock: eliminates cross-core contention
+ * between independent 128-byte guest lock-lines (e.g. PPU coherent stores vs
+ * SPU JobQueue PUTLLCs vs Edge Geometry shared-ring atomics) while avoiding
+ * libc PLT calls and preserving 20 us bounded spin + OS sleep when preempted.
+ * Global spu_lockline_lock() acquires all stripes in ascending order (0..N-1).
+ * States: 0 = unlocked, 1 = locked (no waiters), 2 = locked (contended/waiters). */
+#define SPU_LOCKLINE_STRIPES 64u
+typedef struct {
+    uint32_t state;
+    uint8_t  pad[60];
+} __attribute__((aligned(64))) spu_ll_stripe;
+static spu_ll_stripe g_lockline_stripes[SPU_LOCKLINE_STRIPES];
+
+static inline uint32_t spu_lockline_stripe_idx(uint32_t ea)
+{
+    return ((ea >> SPU_COH_LINE_SHIFT) ^ (ea >> (SPU_COH_LINE_SHIFT + 6u))) &
+           (SPU_LOCKLINE_STRIPES - 1u);
+}
+static inline uint64_t spu_lockline_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+static inline void spu_lockline_relax(void)
+{
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+static inline int spu_lockline_try_one(uint32_t* st)
+{
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(st, &expected, 1u, 0,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static inline void spu_lockline_lock_one(uint32_t* st)
+{
+    if (__builtin_expect(spu_lockline_try_one(st), 1)) return;
+    /* Polite TTAS spin: read-only while locked so we never pull the cache line
+     * into Modified state while the owner is finishing a ~40 ns copy. */
+    for (unsigned backoff = 8; backoff <= 64u; backoff *= 2u) {
+        for (unsigned i = 0; i < backoff; ++i) {
+            if (!__atomic_load_n(st, __ATOMIC_RELAXED)) break;
+            spu_lockline_relax();
+        }
+        if (spu_lockline_try_one(st)) return;
+    }
+    const uint64_t give_up = spu_lockline_now_ns() + 20000u;
+    for (unsigned backoff = 128;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+        for (unsigned i = 0; i < backoff; ++i) {
+            if (!__atomic_load_n(st, __ATOMIC_RELAXED)) break;
+            spu_lockline_relax();
+        }
+        if (spu_lockline_try_one(st)) return;
+        if (spu_lockline_now_ns() >= give_up) break;
+    }
+    /* Park in the kernel via futex until unlocked. */
+    uint32_t c = 0;
+    if (__atomic_compare_exchange_n(st, &c, 1u, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    for (;;) {
+        if (c == 2u || __atomic_compare_exchange_n(st, &c, 2u, 0,
+                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, 2u, NULL, NULL, 0);
+        }
+        c = 0;
+        if (__atomic_compare_exchange_n(st, &c, 2u, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+    }
+}
+static inline void spu_lockline_unlock_one(uint32_t* st)
+{
+    if (__builtin_expect(__atomic_exchange_n(st, 0u, __ATOMIC_RELEASE) == 2u, 0)) {
+        syscall(SYS_futex, st, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    }
+}
+void spu_lockline_lock_ea(uint32_t ea)
+{
+    spu_lockline_lock_one(&g_lockline_stripes[spu_lockline_stripe_idx(ea)].state);
+}
+void spu_lockline_unlock_ea(uint32_t ea)
+{
+    spu_lockline_unlock_one(&g_lockline_stripes[spu_lockline_stripe_idx(ea)].state);
+}
+void spu_lockline_lock(void)
+{
+    for (uint32_t i = 0; i < SPU_LOCKLINE_STRIPES; ++i)
+        spu_lockline_lock_one(&g_lockline_stripes[i].state);
+}
+void spu_lockline_unlock(void)
+{
+    for (uint32_t i = SPU_LOCKLINE_STRIPES; i-- > 0;)
+        spu_lockline_unlock_one(&g_lockline_stripes[i].state);
+}
 #else
 #include <pthread.h>
 #include <time.h>
@@ -84,7 +193,7 @@ void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_
  * then park on the mutex. A running owner releases well inside the spin; a
  * preempted one no longer costs the waiters their cores. The mutex keeps the
  * same non-recursive exclusion and acquire/release publication. */
-static pthread_mutex_t g_lockline = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_lockline __attribute__((aligned(64))) = PTHREAD_MUTEX_INITIALIZER;
 static inline uint64_t spu_lockline_now_ns(void)
 {
 #if defined(__APPLE__)
@@ -122,6 +231,8 @@ void spu_lockline_lock(void)
     if (pthread_mutex_lock(&g_lockline)) abort();
 }
 void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
+void spu_lockline_lock_ea(uint32_t ea) { (void)ea; spu_lockline_lock(); }
+void spu_lockline_unlock_ea(uint32_t ea) { (void)ea; spu_lockline_unlock(); }
 #endif
 
 /* ===========================================================================
@@ -165,7 +276,7 @@ static inline void spu_coh_prefetch_holder(unsigned i)
 }
 static spu_coh_watch* s_coh_watches;
 
-unsigned long g_spu_lr_raise = 0;
+unsigned long g_spu_lr_raise __attribute__((aligned(64))) = 0;
 
 /* ===========================================================================
  * Live holder counts (PS3RECOMP_SPU_LIVE_HOLDERS=1, default off)
@@ -201,8 +312,11 @@ unsigned long g_spu_lr_raise = 0;
  * ===========================================================================*/
 #define SPU_COH_LIVE_SLOTS 65536u
 static uint32_t s_coh_live[SPU_COH_LIVE_SLOTS];
-static int s_coh_live_on = -1;
-unsigned long g_spu_coh_live_skips;
+/* Keep read-mostly flag isolated from frequently incremented counter to avoid
+ * cross-core cache-line false sharing on every spu_coh_live_begin/idle(). */
+static int s_coh_live_on __attribute__((aligned(64))) = -1;
+static int s_coh_live_stats __attribute__((aligned(64))) = -1;
+unsigned long g_spu_coh_live_skips __attribute__((aligned(64))) = 0;
 
 int spu_coh_live_enabled(void)
 {
@@ -210,7 +324,10 @@ int spu_coh_live_enabled(void)
     if (__builtin_expect(on < 0, 0)) {
         const char* e = getenv("PS3RECOMP_SPU_LIVE_HOLDERS");
         on = e && e[0] == '1' && !e[1];
-        __atomic_store_n(&s_coh_live_on, on, __ATOMIC_RELAXED);
+        const char* st = getenv("PS3RECOMP_SPU_LIVE_STATS");
+        int stats = !(st && st[0] == '0' && !st[1]);
+        __atomic_store_n(&s_coh_live_stats, stats, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_coh_live_on, on, __ATOMIC_RELEASE);
         if (on) { fprintf(stderr, "[spu-coh] live reservation holder counts on\n"); fflush(stderr); }
     }
     return on;
@@ -218,7 +335,10 @@ int spu_coh_live_enabled(void)
 
 static inline uint32_t* spu_coh_live_slot(uint32_t ea)
 {
-    return &s_coh_live[(ea >> SPU_COH_LINE_SHIFT) & (SPU_COH_LIVE_SLOTS - 1u)];
+    /* Hash line number so adjacent 128-byte guest lines spread across distinct
+     * 64-byte host cache lines instead of false-sharing in s_coh_live[]. */
+    const uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+    return &s_coh_live[((line * 2654435761u) >> 16) & (SPU_COH_LIVE_SLOTS - 1u)];
 }
 
 void spu_coh_live_end(spu_context* c)
@@ -228,16 +348,23 @@ void spu_coh_live_end(spu_context* c)
     __atomic_fetch_sub(spu_coh_live_slot(c->coh_live_line), 1u, __ATOMIC_RELEASE);
 }
 
-/* Owner thread, at a GETLLAR, before the line is read. */
-static void spu_coh_live_begin(spu_context* c, uint32_t ea)
+/* Owner thread, at a GETLLAR, before the line is read. Returns 1 if a seq_cst
+ * atomic RMW was executed (satisfying the Dekker fence on x86/arm64). */
+static inline int spu_coh_live_begin_fenced(spu_context* c, uint32_t ea)
 {
-    if (!c || spu_coh_live_enabled() <= 0) return;
+    if (!c || spu_coh_live_enabled() <= 0) return 0;
     const uint32_t line = ea & ~127u;
-    if (c->coh_live_counted && c->coh_live_line == line) return;
+    if (c->coh_live_counted && c->coh_live_line == line) return 0;
     spu_coh_live_end(c);
     __atomic_fetch_add(spu_coh_live_slot(line), 1u, __ATOMIC_SEQ_CST);
     c->coh_live_line = line;
     c->coh_live_counted = 1;
+    return 1;
+}
+
+static void spu_coh_live_begin(spu_context* c, uint32_t ea)
+{
+    (void)spu_coh_live_begin_fenced(c, ea);
 }
 
 /* After the writer's fence: may this notify skip the holder walk? */
@@ -245,7 +372,8 @@ static inline int spu_coh_live_idle(uint32_t line)
 {
     if (spu_coh_live_enabled() <= 0) return 0;
     if (__atomic_load_n(spu_coh_live_slot(line), __ATOMIC_RELAXED) != 0) return 0;
-    __atomic_fetch_add(&g_spu_coh_live_skips, 1ul, __ATOMIC_RELAXED);
+    if (__builtin_expect(__atomic_load_n(&s_coh_live_stats, __ATOMIC_RELAXED) != 0, 0))
+        __atomic_fetch_add(&g_spu_coh_live_skips, 1ul, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -306,6 +434,7 @@ void spu_coh_watch_remove(spu_coh_watch* watch)
 
 static void spu_coh_wake_watches(uint32_t line)
 {
+    if (__builtin_expect(s_coh_watches == NULL, 1)) return;
     for (spu_coh_watch* w = s_coh_watches; w; w = w->next)
         if (w->line == line) w->wake(w->opaque);
 }
@@ -397,8 +526,11 @@ int spu_coh_is_reserved(uint32_t addr)
 void ppu_resv_break_line(uint32_t ea);
 void ppu_resv_break_line_absent(uint32_t ea) { (void)ea; }
 #pragma comment(linker, "/alternatename:ppu_resv_break_line=ppu_resv_break_line_absent")
+static inline void spu_coh_break_ppu_fenced(uint32_t ea) { ppu_resv_break_line(ea); }
 #else
 __attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
+__attribute__((weak)) void ppu_resv_break_line_fenced(uint32_t ea) { ppu_resv_break_line(ea); }
+static inline void spu_coh_break_ppu_fenced(uint32_t ea) { ppu_resv_break_line_fenced(ea); }
 #endif
 
 /* ===========================================================================
@@ -456,22 +588,23 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
     if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
         !spu_coh_is_reserved(ea))
         return 0;
-    /* Retire any older reservation before retargeting it. The fence is what
-     * the argument above rests on, and what orders the live count (raised
-     * here, before it) against the caller's copy of the line. */
-    spu_coh_live_begin(ctx, ea);
+    /* Publish the new reservation first, then raise the live-holder count with
+     * seq_cst (which orders both resv_valid=1 and the live count before the
+     * caller's copy of the line, saving a redundant MFENCE). If already counted
+     * on the same line or live-holders is off, emit the seq_cst fence directly. */
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
     __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!spu_coh_live_begin_fenced(ctx, ea))
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1;
 }
 
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
-    ppu_resv_break_line(ea);
     spu_coh_writer_fence();
+    spu_coh_break_ppu_fenced(ea);
     spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
@@ -482,7 +615,7 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
         if (spu_coh_holds(c, line)) {
             SPU_EVENT_SET(c, SPU_EVENT_LR);
             __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
-            g_spu_lr_raise++;
+            __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);
             spu_ch_wake(c);
         }
     }
@@ -491,8 +624,8 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
 void spu_coh_notify_write(uint32_t ea)
 {
     uint32_t line = ea & ~127u;
-    ppu_resv_break_line(ea);
     spu_coh_writer_fence();
+    spu_coh_break_ppu_fenced(ea);
     spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
@@ -512,13 +645,27 @@ void spu_coh_notify_write(uint32_t ea)
                   if ((++n % 200000) == 1)
                       fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
                               n, line, c->image_id, (void*)c); } }
-            g_spu_lr_raise++;
+            __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);
             /* The event_status store has to be visible before the wake. The
              * waiter re-polls its predicate on a timeout as well, so a
              * straggling store costs latency and not the wakeup itself. */
             spu_ch_wake(c);
         }
     }
+}
+
+void spu_coh_store_notify(uint32_t ea, uint8_t* dst, const void* src, size_t n)
+{
+    spu_lockline_lock_ea(ea);
+    switch (n) {
+    case 4: memcpy(dst, src, 4); break;
+    case 8: memcpy(dst, src, 8); break;
+    case 1: *dst = *(const uint8_t*)src; break;
+    case 2: memcpy(dst, src, 2); break;
+    default: memcpy(dst, src, n); break;
+    }
+    spu_coh_notify_write(ea);
+    spu_lockline_unlock_ea(ea);
 }
 
 #ifdef __cplusplus

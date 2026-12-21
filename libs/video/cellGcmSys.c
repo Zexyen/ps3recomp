@@ -2452,6 +2452,38 @@ static int gcm_legacy_method_has_effect(u32 m)
     }
 }
 
+/* True if a contiguous 3D method run [method .. end_m] (or single non-inc
+ * method) can hit any method that gcm_3d_method acts on when legacy_state_live
+ * is 0: {0x0050, 0x0104, 0x0180, 0x01A4, 0x01A8, 0x1800, 0x1D6C, 0x1D70, 0x1D74}. */
+static inline int gcm_3d_run_needs_gcm(u32 method, u32 count, int non_inc)
+{
+    if (non_inc) {
+        if (method > 0x01A8u && method != 0x1800u &&
+            (method < 0x1D6Cu || method > 0x1D74u))
+            return 0;
+        return 1;
+    }
+    const u32 end_m = method + (count - 1u) * 4u;
+    if (method > 0x01A8u && (end_m < 0x1800u || (method > 0x1800u && end_m < 0x1D6Cu) || method > 0x1D74u))
+        return 0;
+    return 1;
+}
+
+#if !defined(_MSC_VER)
+__attribute__((weak))
+void rsx_draw_engine_method_run(u32 subch_bits, u32 method,
+                                const u8* be_words, u32 count, int non_inc)
+{
+    for (u32 i = 0; i < count; i++) {
+        const u32 cm = non_inc ? method : (method + i * 4u);
+        u32 val;
+        memcpy(&val, be_words + (size_t)i * 4u, 4);
+        val = __builtin_bswap32(val);
+        rsx_draw_engine_method(subch_bits | cm, val);
+    }
+}
+#endif
+
 /* GCM_GET_EQ_PUT=1: see where get is published at the end of a pass. */
 static int gcm_get_eq_put(void)
 {
@@ -3071,11 +3103,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     }
                     if (draw_eng) {
                         const u32 sc_bits = subch << 13;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 cm = (type == 0) ? (method + i * 4) : method;
-                            const u32 val = vm_read32(dea + i * 4);
-                            rsx_draw_engine_method(sc_bits | cm, val);
-                            gcm_3d_method(&s_state, cm, val, legacy_state_live, end_off);
+                        const int non_inc = (type != 0);
+                        if (!legacy_state_live && !gcm_3d_run_needs_gcm(method, count, non_inc)) {
+                            rsx_draw_engine_method_run(sc_bits, method, vm_base + dea, count, non_inc);
+                        } else {
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 cm = non_inc ? method : (method + i * 4);
+                                const u32 val = vm_read32(dea + i * 4);
+                                rsx_draw_engine_method(sc_bits | cm, val);
+                                gcm_3d_method(&s_state, cm, val, legacy_state_live, end_off);
+                            }
                         }
                     } else {
                         for (u32 i = 0; i < count; i++)

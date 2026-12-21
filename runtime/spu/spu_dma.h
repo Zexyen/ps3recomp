@@ -76,6 +76,18 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
     return 1;
 }
 
+/* Single-page fast path for 128-byte aligned atomic lock-lines (cannot cross a
+ * 64 KiB page boundary). */
+static inline int mfc_ea_line_committed(uint32_t ea)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    if (__builtin_expect(!vm_base, 0)) return 0;
+    const uint32_t pg = ea >> 16;
+    if (__builtin_expect((g_vm_page_bitmap[pg >> 3] >> (pg & 7u)) & 1u, 1))
+        return 1;
+    return mfc_ea_range_committed(ea, 128u);
+}
+
 /* MFC queue depth */
 #define MFC_QUEUE_DEPTH     16
 
@@ -206,7 +218,7 @@ static void spu_put_watch_hit(const spu_context* spu, uint32_t lsa, uint64_t ea,
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
  */
-static inline int mfc_diag_any(void)
+static inline __attribute__((always_inline)) int mfc_diag_any(void)
 {
     static int s_any = -1;
     if (__builtin_expect(s_any < 0, 0)) {
@@ -217,7 +229,13 @@ static inline int mfc_diag_any(void)
                  getenv("LBP_SKIP_NULL_DMA") || getenv("SPU_OVL_DIAG") ||
                  getenv("SPU_STACKEA_WATCH") || getenv("SPU_SMC_WATCH") ||
                  getenv("SPU_LS_WATCH") || getenv("SPU_LOCKGUARD") ||
-                 getenv("SPU_POISON_DMA_WATCH")) ? 1 : 0;
+                 getenv("SPU_POISON_DMA_WATCH") || getenv("SPU_DMATRACE_ALL") ||
+                 getenv("SPU_DMATRACE") || getenv("SPU_DMATRACE_RAW") ||
+                 getenv("SPU_DUMP_GET") || getenv("SPU_CMDHIST") ||
+                 getenv("SPU_WATCHEA") || getenv("SPU_WATCHLSA") ||
+                 getenv("SPU_ROWCOV") || getenv("SPU_VRAMPC") ||
+                 getenv("SPU_H2LSRC") || getenv("SPU_PUTEA") ||
+                 getenv("YDKJ_CRI_CHAIN") || getenv("SPU_CMDDUMP")) ? 1 : 0;
     }
     return s_any;
 }
@@ -225,7 +243,8 @@ static inline int mfc_diag_any(void)
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
-    if (__builtin_expect(mfc_diag_any(), 0)) {
+    const int diag = mfc_diag_any();
+    if (__builtin_expect(diag, 0)) {
     { static uint32_t s_pw = 1u;   /* 1: not read yet, 0: off, else the watched word */
       if (s_pw == 1u) { const char* e = getenv("PS3RECOMP_SPU_PUT_WATCH");
                         s_pw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }
@@ -266,7 +285,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         spu_lockline_unlock();
         return 0;
     }
-    if (__builtin_expect(mfc_diag_any(), 0)) {
+    if (__builtin_expect(diag, 0)) {
     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
      * this guest address. A DMA landing in the loaded ELF image is always a
      * bug, and it is invisible to the sampling traces -- YDKJ had an SPU job
@@ -340,7 +359,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                           lsa, (uint32_t)ea, size);
               return 0;
           } } }
-    if (__builtin_expect(mfc_diag_any(), 0)) {
+    if (__builtin_expect(diag, 0)) {
     /* SPU_DMACHK=1: report transfers that break the MFC rules the guest's own
      * dma.h asserts on -- size 0 or > 16 KB, size not a multiple of 16 for
      * transfers of 16+ bytes, or LSA/EA not sharing 16-byte alignment. */
@@ -529,6 +548,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
     uint8_t* ls_ptr = &spu->ls[lsa];
     uint8_t* ea_ptr = vm_base + (uint32_t)ea; /* PS3 uses 32-bit effective addresses for SPU DMA */
 
+    if (__builtin_expect(diag, 0)) {
     /* SPU_STACKEA_WATCH=1: the LBP JobManagerWorker completion protocol hands the
      * SPU job a completion-word EA (param[4]) that lives on the PPU stack
      * (0xD00Cxxxx = VM_STACK_BASE region); the job must DMA a nonzero word there
@@ -620,10 +640,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
     /* The DSP descriptor arrives as a 368-byte GET shortly before the section
      * load; remember where it came from so the substitution below can name it.
      * That guest address is what a write-watch needs to find its producer. */
+    }
     static uint32_t s_desc_ea = 0;
-    if (mfc_is_get(cmd) && size == 368) s_desc_ea = (uint32_t)ea;
+    if (__builtin_expect(diag, 0) && mfc_is_get(cmd) && size == 368) s_desc_ea = (uint32_t)ea;
     if (mfc_is_get(cmd)) {
-        if (__builtin_expect(mfc_diag_any(), 0)) {
+        if (__builtin_expect(diag, 0)) {
             if (!(uint32_t)ea && size) {
                 static int s_di = -1;
                 if (s_di < 0) s_di = getenv("SPU_DSP_IMAGE_EA") ? 1 : 0;
@@ -693,7 +714,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
             }
         }
-        if (__builtin_expect(mfc_diag_any(), 0)) {
+        if (__builtin_expect(diag, 0)) {
             { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
               if (s_se && size >= 4) { static int _n = 0;
                 for (uint32_t o = 0; o + 4 <= size && _n < 60; o += 4) {
@@ -763,7 +784,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             extern void spu_coh_notify_write_except(uint32_t, const void*);
             extern void spu_lockline_lock(void);
             extern void spu_lockline_unlock(void);
-            if (__builtin_expect(mfc_diag_any(), 0)) {
+            extern void spu_lockline_lock_ea(uint32_t);
+            extern void spu_lockline_unlock_ea(uint32_t);
+            if (__builtin_expect(diag, 0)) {
                 extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
                 spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
             }
@@ -797,6 +820,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                     if (a == a1) break;
                 }
                 spu_lockline_unlock();
+            } else if (span_reserved && a0 == a1) {
+                spu_lockline_lock_ea(a0);
+                memcpy(ea_ptr, ls_ptr, size);
+                spu_coh_notify_write_except(a0, spu);
+                spu_lockline_unlock_ea(a0);
             } else if (span_reserved) {
                 spu_lockline_lock();
                 memcpy(ea_ptr, ls_ptr, size);
@@ -820,9 +848,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 if (__builtin_expect(spu_coh_span_reserved(a0, a1), 0)) {
                     for (uint32_t a = a0; ; a += 128u) {
                         if (spu_coh_line_reserved(a)) {
-                            spu_lockline_lock();
+                            spu_lockline_lock_ea(a);
                             spu_coh_notify_write_except(a, spu);
-                            spu_lockline_unlock();
+                            spu_lockline_unlock_ea(a);
                         }
                         if (a == a1) break;
                     }
@@ -863,6 +891,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * SPU_POISON_DMA_WATCH=1 (see below). */
         { uint32_t e = (uint32_t)ea;
           int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
+          if (__builtin_expect(hitregion || diag, 0)) {
           int haspoison = 0;
           static int s_poison_watch = -1;
           /* SPU_POISON_DMA_WATCH=1 (any value): scan every PUT payload for the
@@ -880,7 +909,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
               if (PS3_LOG_FIRST(_n, 12))
                   fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
                           spu->image_id, e, size, lsa, hitregion, haspoison);
-          } }
+          } } }
     }
 
     return 0;
@@ -1102,6 +1131,14 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
 
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
+    const int diag = mfc_diag_any();
+    uint32_t lsa  = spu->mfc_lsa;
+    uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
+    uint32_t size = spu->mfc_size;
+    uint32_t tag  = spu->mfc_tag & 0x1F;
+    int rc = 0;
+
+    if (__builtin_expect(diag, 0)) {
     /* SPU_CMDHIST=1: every MFC command that reaches the engine, by opcode and
      * SPU image. Catches list DMAs (putl/getl) that never reach
      * mfc_do_transfer's per-element path. */
@@ -1114,11 +1151,6 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
                   if (h[c][im]) fprintf(stderr, "   cmd=0x%02X img=%d  %llu%c",
                                         c, im, h[c][im], 10);
           } } }
-    uint32_t lsa  = spu->mfc_lsa;
-    uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
-    uint32_t size = spu->mfc_size;
-    uint32_t tag  = spu->mfc_tag & 0x1F;
-    int rc = 0;
 
     /* SPU_WATCHEA=<hex guest addr>: report every DMA whose destination range
      * covers one word, with the SPU id, its pc and the value the word holds
@@ -1406,6 +1438,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
             fflush(stderr);
         }
     }
+    } /* end if (diag) pre-transfer */
 
     /* A job re-issuing the SAME transfer forever is wedged, not slow: nothing
      * about its state can change if the DMA is all it is doing. This used to
@@ -1493,6 +1526,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     /* DMA trace for the cri task (image 22): log each transfer's LS/EA/size so we
      * can see the work-fetch GET (func_000040F0) that precedes the branch-to-0 and
      * whether its source EA holds valid work-queue data. Env SPU_DMATRACE_ALL. */
+    if (__builtin_expect(diag, 0)) {
     {
         static int64_t dt=-2; if (dt==-2){ const char* e=getenv("SPU_DMATRACE_ALL"); dt=e?1:0; }
         /* SPU_DMATRACE=<img> traces one image; SPU_DMATRACE_ALL keeps the old
@@ -1641,6 +1675,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
                         fd_lo,fd_hi, (fd_hi>=fd_lo)?(fd_hi-fd_lo):0);
         }
     }
+    } /* end if (diag) pre-execute */
 
     /* Policy-module observation trace: every SPURS PM run's first transfers,
      * always on (policy runs are rare and their DMA pattern is the primary
@@ -1730,7 +1765,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 
     /* After a cri-task GET, dump the bytes it just read (the task context) so we
      * can tell if eaContext holds valid SPURS work data or garbage. */
-    {
+    if (__builtin_expect(diag, 0)) {
         static int64_t dt2=-2; if (dt2==-2){ const char* e=getenv("SPU_DMATRACE_ALL"); dt2=e?1:0; }
         if (dt2 && spu->image_id==22 && cmd==0x40 /*GET*/ && size<=0x80) {
             static int _g=0; if (PS3_LOG_FIRST(_g, 6)) {

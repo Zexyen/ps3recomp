@@ -316,10 +316,22 @@ static inline u128 spu_xor(u128 a, u128 b) {
 #else
 static inline u128 spu_xor(u128 a, u128 b) { return spu_xor_ref(a, b); }
 #endif
+#if SPU_X86 && defined(__AVX512VL__)
+static inline u128 spu_nand(u128 a, u128 b){ return spu__xs(_mm_ternarylogic_epi32(spu__xl(a), spu__xl(b), spu__xl(b), 0x3F)); }
+static inline u128 spu_nor(u128 a, u128 b) { return spu__xs(_mm_ternarylogic_epi32(spu__xl(a), spu__xl(b), spu__xl(b), 0x03)); }
+static inline u128 spu_andc(u128 a, u128 b){ return spu__xs(_mm_andnot_si128(spu__xl(b), spu__xl(a))); }
+static inline u128 spu_orc(u128 a, u128 b) { return spu__xs(_mm_ternarylogic_epi32(spu__xl(a), spu__xl(b), spu__xl(b), 0xF3)); }
+#elif SPU_X86
+static inline u128 spu_nand(u128 a, u128 b){ u128 r; r._u64[0]=~(a._u64[0]&b._u64[0]); r._u64[1]=~(a._u64[1]&b._u64[1]); return r; }
+static inline u128 spu_nor(u128 a, u128 b) { u128 r; r._u64[0]=~(a._u64[0]|b._u64[0]); r._u64[1]=~(a._u64[1]|b._u64[1]); return r; }
+static inline u128 spu_andc(u128 a, u128 b){ return spu__xs(_mm_andnot_si128(spu__xl(b), spu__xl(a))); }
+static inline u128 spu_orc(u128 a, u128 b) { u128 r; r._u64[0]=a._u64[0]|~b._u64[0]; r._u64[1]=a._u64[1]|~b._u64[1]; return r; }
+#else
 static inline u128 spu_nand(u128 a, u128 b){ u128 r; r._u64[0]=~(a._u64[0]&b._u64[0]); r._u64[1]=~(a._u64[1]&b._u64[1]); return r; }
 static inline u128 spu_nor(u128 a, u128 b) { u128 r; r._u64[0]=~(a._u64[0]|b._u64[0]); r._u64[1]=~(a._u64[1]|b._u64[1]); return r; }
 static inline u128 spu_andc(u128 a, u128 b){ u128 r; r._u64[0]=a._u64[0]&~b._u64[0]; r._u64[1]=a._u64[1]&~b._u64[1]; return r; }
 static inline u128 spu_orc(u128 a, u128 b) { u128 r; r._u64[0]=a._u64[0]|~b._u64[0]; r._u64[1]=a._u64[1]|~b._u64[1]; return r; }
+#endif
 static inline u128 spu_andi_ref(u128 a, int32_t imm){ u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]&(uint32_t)imm; return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_andi(u128 a, int32_t imm) {
@@ -452,6 +464,10 @@ static inline u128 spu_selb_ref(u128 a, u128 b, u128 c) {
 static inline u128 spu_selb(u128 a, u128 b, u128 c) {
     return spu__st(vbslq_u32(spu__ld(c), spu__ld(b), spu__ld(a)));
 }
+#elif SPU_X86 && defined(__AVX512VL__)
+static inline u128 spu_selb(u128 a, u128 b, u128 c) {
+    return spu__xs(_mm_ternarylogic_epi32(spu__xl(a), spu__xl(b), spu__xl(c), 0xD8));
+}
 #elif SPU_X86
 static inline u128 spu_selb(u128 a, u128 b, u128 c) {
     const __m128i m = spu__xl(c); return spu__xs(_mm_or_si128(_mm_andnot_si128(m, spu__xl(a)), _mm_and_si128(m, spu__xl(b))));
@@ -464,7 +480,23 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, 
  *   sel & 0xC0 == 0xC0 -> 0xFF
  *   sel & 0xC0 == 0x80 -> 0x00
  *   otherwise           -> concat{a,b}[sel & 0x1F] */
-#if defined(__SSE4_1__)
+#if defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#include <immintrin.h>
+/* AVX-512VBMI vpermi2b version: single-instruction 32-byte cross-register
+ * shuffle across {A, B} with zero-masking for 0x80..0xBF and mask-moves for
+ * 0xC0..0xFF. Constant selectors without >=0xC0 fold to a single vpermi2b. */
+static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+    __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
+    const __m128i idx = _mm_xor_si128(C, _mm_set1_epi8(3));
+    const __mmask16 m80 = _mm_movepi8_mask(C);
+    const __mmask16 mC0 = _mm_cmpge_epu8_mask(C, _mm_set1_epi8((char)0xC0));
+    const __mmask16 mE0 = _mm_cmpge_epu8_mask(C, _mm_set1_epi8((char)0xE0));
+    __m128i r = _mm_maskz_permutex2var_epi8((__mmask16)~m80, A, idx, B);
+    r = _mm_mask_mov_epi8(r, mC0, _mm_set1_epi8((char)0xFF));
+    r = _mm_mask_mov_epi8(r, mE0, _mm_set1_epi8((char)0x80));
+    u128 out; memcpy(&out, &r, 16); return out;
+}
+#elif defined(__SSE4_1__)
 #include <smmintrin.h>
 /* pshufb version: one of the hottest SPU ops (~11% of GH3's FMOD mixer task
  * and 957 sites in ACV Edge Geometry). SPU byte P lives at host byte P^3, so
@@ -1234,17 +1266,26 @@ SPU__X8_FIX_ATTR __m128i spu__x8_rz_fnms_fix(__m128i a, __m128i b, __m128i c) {
 SPU__X8_SLOW __m128i spu__x8_fa_slow(__m128i a, __m128i b, uint32_t negb) { return spu__x8_fa_v(a, b, negb); }
 SPU__X8_SLOW __m128i spu__x8_fm_slow(__m128i a, __m128i b) { return spu__x8_fm_v(a, b); }
 SPU__X8_SLOW __m128i spu__x8_fma_slow(__m128i a, __m128i b, __m128i c, uint32_t np, uint32_t nc) { return spu__x8_fma_v(a, b, c, np, nc); }
-SPU__X8_INLINE __m128i spu__x8_rz_inrange(__m128i s) {
-    return _mm_cmpgt_epi32(_mm_set1_epi32(0x7F7FFFFF), _mm_and_si128(s, _mm_set1_epi32(0x7FFFFFFF)));
+/* Every lane has |s| < FLT_MAX (0x7F7FFFFF). */
+SPU__X8_INLINE int spu__x8_rz_all_inrange(__m128i s) {
+    const __m128i abs_s = _mm_and_si128(s, _mm_set1_epi32(0x7FFFFFFF));
+#if defined(__AVX512VL__)
+    return _mm_cmpge_epu32_mask(abs_s, _mm_set1_epi32(0x7F7FFFFF)) == 0;
+#else
+    const __m128i ovf = _mm_add_epi32(abs_s, _mm_set1_epi32(0x00800001));
+    return _mm_movemask_ps(_mm_castsi128_ps(ovf)) == 0;
+#endif
 }
+/* Under RZ+FTZ+DAZ with |s| < FLT_MAX, s + (+0.0f) turns -0.0 into +0.0 and
+ * leaves every other finite value bit-identical in a single instruction. */
 SPU__X8_INLINE __m128i spu__x8_rz_flush0(__m128 s) {
-    return _mm_castps_si128(_mm_andnot_ps(_mm_cmpeq_ps(s, _mm_setzero_ps()), s));
+    return _mm_castps_si128(_mm_add_ps(s, _mm_setzero_ps()));
 }
 SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
     if (__builtin_expect(!spu__x8_rz(), 0)) return spu__x8_st(spu__x8_fa_slow(x, y, 0));
     const __m128 s = _mm_add_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y));
-    if (__builtin_expect(spu__x8_all4(spu__x8_rz_inrange(_mm_castps_si128(s))), 1))
+    if (__builtin_expect(spu__x8_rz_all_inrange(_mm_castps_si128(s)), 1))
         return spu__x8_st(spu__x8_rz_flush0(s));
     return spu__x8_st(spu__x8_rz_fa_fix(x, y));
 }
@@ -1252,28 +1293,40 @@ SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
     if (__builtin_expect(!spu__x8_rz(), 0)) return spu__x8_st(spu__x8_fa_slow(x, y, 0x80000000u));
     const __m128 s = _mm_sub_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y));
-    if (__builtin_expect(spu__x8_all4(spu__x8_rz_inrange(_mm_castps_si128(s))), 1))
+    if (__builtin_expect(spu__x8_rz_all_inrange(_mm_castps_si128(s)), 1))
         return spu__x8_st(spu__x8_rz_flush0(s));
     return spu__x8_st(spu__x8_rz_fs_fix(x, y));
 }
 SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
     if (__builtin_expect(!spu__x8_rz(), 0)) return spu__x8_st(spu__x8_fm_slow(x, y));
+    /* Edge Geometry frequently multiplies 0.0 by exp=255 sentinels (0xFFFFFFFF)
+     * in culled lanes; keep zero-product lanes on the fast path (SPU: 0*x == +0). */
     const __m128i em = _mm_set1_epi32(0x7F800000);
+#if defined(__AVX512VL__)
+    const __mmask8 zp = _mm_testn_epi32_mask(x, em) | _mm_testn_epi32_mask(y, em);
+    const __m128 s = _mm_mul_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y));
+    const __m128i abs_s = _mm_and_si128(_mm_castps_si128(s), _mm_set1_epi32(0x7FFFFFFF));
+    const __mmask8 bad = _mm_mask_cmpge_epu32_mask((__mmask8)~zp, abs_s, _mm_set1_epi32(0x7F7FFFFF));
+    if (__builtin_expect(bad == 0, 1))
+        return spu__x8_st(_mm_castps_si128(_mm_maskz_add_ps((__mmask8)~zp, s, _mm_setzero_ps())));
+#else
     const __m128i z0 = _mm_setzero_si128();
     const __m128i zp = _mm_or_si128(_mm_cmpeq_epi32(_mm_and_si128(x, em), z0),
                                     _mm_cmpeq_epi32(_mm_and_si128(y, em), z0));
     const __m128 s = _mm_mul_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y));
-    const __m128i ok = _mm_or_si128(spu__x8_rz_inrange(_mm_castps_si128(s)), zp);
-    if (__builtin_expect(spu__x8_all4(ok), 1))
+    const __m128i abs_s = _mm_and_si128(_mm_castps_si128(s), _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i bad = _mm_andnot_si128(zp, _mm_add_epi32(abs_s, _mm_set1_epi32(0x00800001)));
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) == 0, 1))
         return spu__x8_st(_mm_andnot_si128(zp, spu__x8_rz_flush0(s)));
+#endif
     return spu__x8_st(spu__x8_rz_fm_fix(x, y));
 }
 SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b), z = spu__x8_ld(c);
     if (__builtin_expect(!spu__x8_rz(), 0)) return spu__x8_st(spu__x8_fma_slow(x, y, z, 0, 0));
     const __m128 s = _mm_fmadd_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y), _mm_castsi128_ps(z));
-    if (__builtin_expect(spu__x8_all4(spu__x8_rz_inrange(_mm_castps_si128(s))), 1))
+    if (__builtin_expect(spu__x8_rz_all_inrange(_mm_castps_si128(s)), 1))
         return spu__x8_st(spu__x8_rz_flush0(s));
     return spu__x8_st(spu__x8_rz_fma_fix(x, y, z));
 }
@@ -1281,7 +1334,7 @@ SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b), z = spu__x8_ld(c);
     if (__builtin_expect(!spu__x8_rz(), 0)) return spu__x8_st(spu__x8_fma_slow(x, y, z, 0, 0x80000000u));
     const __m128 s = _mm_fmsub_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y), _mm_castsi128_ps(z));
-    if (__builtin_expect(spu__x8_all4(spu__x8_rz_inrange(_mm_castps_si128(s))), 1))
+    if (__builtin_expect(spu__x8_rz_all_inrange(_mm_castps_si128(s)), 1))
         return spu__x8_st(spu__x8_rz_flush0(s));
     return spu__x8_st(spu__x8_rz_fms_fix(x, y, z));
 }
@@ -1289,7 +1342,7 @@ SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b), z = spu__x8_ld(c);
     if (__builtin_expect(!spu__x8_rz(), 0)) return spu__x8_st(spu__x8_fma_slow(x, y, z, 0x80000000u, 0));
     const __m128 s = _mm_fnmadd_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y), _mm_castsi128_ps(z));
-    if (__builtin_expect(spu__x8_all4(spu__x8_rz_inrange(_mm_castps_si128(s))), 1))
+    if (__builtin_expect(spu__x8_rz_all_inrange(_mm_castps_si128(s)), 1))
         return spu__x8_st(spu__x8_rz_flush0(s));
     return spu__x8_st(spu__x8_rz_fnms_fix(x, y, z));
 }
