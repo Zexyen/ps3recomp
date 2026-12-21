@@ -37,6 +37,8 @@ static u32 s_gcm_context_ea = 0;
 #include <windows.h>
 #else
 #include <time.h>
+#include <pthread.h>
+#include <errno.h>
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -786,8 +788,21 @@ void cellGcmSetWaitFlip(void)
 #ifdef _WIN32
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
 #endif  /* elsewhere: runtime/platform/win32_compat.h */
+    const u64 period = cellGcmGetFlipPeriodNs();
+#ifndef _WIN32
+    if (s_flip_pacing != 0 && period < 5000000ull) {
+        for (int i = 0; i < 640 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++) {
+            gcm_flip_adaptive_poll();
+            if (s_flip_status != CELL_GCM_FLIP_STATUS_WAITING) break;
+            usleep(100);
+        }
+        return;
+    }
+#endif
+    (void)period;
     for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++) {
         if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
+        if (s_flip_status != CELL_GCM_FLIP_STATUS_WAITING) break;
         Sleep(1);
     }
     /* A flip still WAITING after the bound is left to the tick. Forcing DONE
@@ -861,7 +876,18 @@ static volatile LONG s_gcm_pumping = 0;
 #else
 #include <stdatomic.h>
 static atomic_int s_gcm_pending = 0;
-#define GCM_PENDING_SET(bits)  atomic_fetch_or(&s_gcm_pending, (bits))
+static pthread_mutex_t s_gcm_intr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_gcm_intr_cv = PTHREAD_COND_INITIALIZER;
+static int s_gcm_intr_sleeping = 0;
+static void gcm_intr_wake(void)
+{
+    if (__atomic_load_n(&s_gcm_intr_sleeping, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&s_gcm_intr_mu);
+        pthread_cond_signal(&s_gcm_intr_cv);
+        pthread_mutex_unlock(&s_gcm_intr_mu);
+    }
+}
+#define GCM_PENDING_SET(bits)  do { atomic_fetch_or(&s_gcm_pending, (bits)); gcm_intr_wake(); } while (0)
 #define GCM_PENDING_TAKE()     atomic_exchange(&s_gcm_pending, 0)
 static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
 #define GCM_PUMP_TRY_ENTER() (!atomic_flag_test_and_set_explicit(&s_gcm_pumping, memory_order_acquire))
@@ -875,36 +901,92 @@ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
  * waits for the one after, and everything the title orders behind its flip
  * waits with it. Adaptive pacing completes an executed flip as soon as one
  * display period has passed since the previous completion: at
- * max(execution, last completion + 1/60 s). It still completes only flips
+ * max(execution, last completion + period). It still completes only flips
  * the drain has executed, through the same pending-completion and delivery
  * path as the beat (status, handler, and the late-delivery and newer-request
  * rules in ppu_gcm_pump), and never more than one per period. The vblank
  * count, vblank interrupt and handler stay on the ticker. Completions are
  * polled wherever one may have become possible: after each drain, on the
- * beat, and while the guest waits on or polls the flip status. */
+ * beat, and while the guest waits on or polls the flip status.
+ *
+ * PS3RECOMP_FPS_LIMIT (or cellGcmSetTargetFps) configures the pacing period:
+ *   unset / <0 : 1/60 s unless guest selected HSYNC_WITH_NOISE (3 -> uncapped)
+ *   0          : uncapped (0 ns; complete every executed flip immediately)
+ *   N > 0      : 1/N s (arbitrary frame rate cap: 30, 60, 120, 144, 240, ...) */
 #define GCM_FLIP_PERIOD_NS 16666667ull
 static int s_flip_done_any;
 static u64 s_flip_done_ns;
+static s32 s_target_fps_cfg = -2;   /* -2 unread, -1 default, 0 uncapped, >0 Hz */
 static unsigned long long s_flip_adaptive_completions;
 static u64 (*s_flip_clock)(void) = get_timestamp_ns;   /* tests substitute it */
+
+void cellGcmSetTargetFps(s32 fps)
+{
+    s_target_fps_cfg = (fps < 0) ? -1 : fps;
+    fprintf(stderr, "[flip pacing] target FPS set to %d%s\n",
+            (int)s_target_fps_cfg,
+            s_target_fps_cfg == 0 ? " (uncapped)" :
+            s_target_fps_cfg < 0  ? " (default)"  : " Hz");
+}
+
+s32 cellGcmGetTargetFps(void)
+{
+    if (s_target_fps_cfg == -2) {
+        const char* e = getenv("PS3RECOMP_FPS_LIMIT");
+        if (!e || !*e) e = getenv("VENIDE_FPS_LIMIT");
+        if (!e || !*e || !strcmp(e, "native") || !strcmp(e, "default")) {
+            s_target_fps_cfg = -1;
+        } else if (!strcmp(e, "unlimited") || !strcmp(e, "uncapped") || !strcmp(e, "off")) {
+            s_target_fps_cfg = 0;
+        } else {
+            char* end = NULL;
+            long v = strtol(e, &end, 10);
+            s_target_fps_cfg = (end && end != e && v >= 0 && v <= 10000) ? (s32)v : -1;
+        }
+    }
+    return s_target_fps_cfg;
+}
+
+u64 cellGcmGetFlipPeriodNs(void)
+{
+    const s32 fps = cellGcmGetTargetFps();
+    if (fps == 0) return 0ull;
+    if (fps > 0)  return 1000000000ull / (u64)fps;
+    if (s_flip_mode == CELL_GCM_DISPLAY_HSYNC_WITH_NOISE) return 0ull;
+    return GCM_FLIP_PERIOD_NS;
+}
+
 static int gcm_flip_adaptive(void)
 {
     if (s_flip_pacing < 0) {
         const char* e = getenv("PS3RECOMP_GCM_FLIP_PACING");
         s_flip_pacing = e && !strcmp(e, "adaptive");
-        if (s_flip_pacing)
-            fprintf(stderr, "[flip pacing] adaptive: an executed flip completes one period after the last\n");
+        if (s_flip_pacing) {
+            const s32 fps = cellGcmGetTargetFps();
+            fprintf(stderr, "[flip pacing] adaptive: target=%s (period=%llu ns)\n",
+                    fps == 0 ? "uncapped" : fps > 0 ? "custom" : "60Hz/guest",
+                    (unsigned long long)cellGcmGetFlipPeriodNs());
+        }
     }
     return s_flip_pacing;
 }
 static void gcm_flip_adaptive_poll(void)
 {
     if (!gcm_flip_adaptive()) return;
+    const u64 period = cellGcmGetFlipPeriodNs();
     const u64 now = s_flip_clock();
     FLIP_LOCK();
-    const int due = !s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS;
+    const int due = (period == 0ull) || !s_flip_done_any || (now - s_flip_done_ns >= period);
     const int complete = due && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (complete) { s_flip_tick_seq = s_flip_req_seq; s_flip_done_ns = now; s_flip_done_any = 1; }
+    if (complete) {
+        s_flip_tick_seq = s_flip_req_seq;
+        s_last_flip_time = ps3_system_time_us();
+        if (period == 0ull || !s_flip_done_any || (now - s_flip_done_ns) >= period * 2ull)
+            s_flip_done_ns = now;
+        else
+            s_flip_done_ns += period;
+        s_flip_done_any = 1;
+    }
     FLIP_UNLOCK();
     if (!complete) return;
     GCM_PENDING_SET(2);
@@ -1005,7 +1087,24 @@ static void gcm_intr_main(void* unused)
 #ifdef _WIN32
     for (;;) { ppu_gcm_pump(); Sleep(1); }
 #else
-    for (;;) { ppu_gcm_pump(); usleep(250); }
+    for (;;) {
+        ppu_gcm_pump();
+        if (atomic_load_explicit(&s_gcm_pending, memory_order_acquire) ||
+            atomic_load_explicit(&s_user_pending, memory_order_acquire))
+            continue;
+        pthread_mutex_lock(&s_gcm_intr_mu);
+        __atomic_store_n(&s_gcm_intr_sleeping, 1, __ATOMIC_RELEASE);
+        if (!atomic_load_explicit(&s_gcm_pending, memory_order_acquire) &&
+            !atomic_load_explicit(&s_user_pending, memory_order_acquire)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 2000000L; /* 2 ms fallback */
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&s_gcm_intr_cv, &s_gcm_intr_mu, &ts);
+        }
+        __atomic_store_n(&s_gcm_intr_sleeping, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&s_gcm_intr_mu);
+    }
 #endif
 }
 
@@ -4829,6 +4928,8 @@ void cellGcmQueueUserCommand(u32 cmd)
     GCM_USER_PENDING_STORE((1ULL << 32) | cmd);
 #ifdef _WIN32
     gcm_pump_wake();
+#else
+    gcm_intr_wake();
 #endif
 }
 

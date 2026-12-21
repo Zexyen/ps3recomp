@@ -140,6 +140,57 @@ int main(int argc, char** argv)
     p = GCM_PENDING_TAKE();
     check(s_vblank_count == v0 + 2 && (p & 1), "vblanks advance on the ticker in both modes");
 
+    /* 6: arbitrary target FPS and HSYNC_WITH_NOISE uncapped mode (adaptive). */
+    if (adaptive) {
+        /* Clean state from step 4's unexecuted flip. */
+        s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+        s_flip_done_any = 0;
+
+        /* 120 FPS = 8,333,333 ns period. */
+        cellGcmSetTargetFps(120);
+        check(cellGcmGetFlipPeriodNs() == 1000000000ull / 120ull,
+              "adaptive: 120 FPS sets 8.333 ms flip period");
+        g_now = 1000 * MS;
+        cellGcmResetFlipStatus();
+        flip_executed();
+        (void)cellGcmGetFlipStatus();
+        p = take_and_deliver();
+        check(p == 2 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_DONE,
+              "adaptive 120fps: initial flip completes immediately");
+
+        g_now += 8 * MS;
+        cellGcmResetFlipStatus();
+        flip_executed();
+        (void)cellGcmGetFlipStatus();
+        check(!(GCM_PENDING_TAKE() & 2), "adaptive 120fps: does not complete at 8.0 ms");
+
+        g_now += 333334ull;
+        (void)cellGcmGetFlipStatus();
+        p = take_and_deliver();
+        check(p == 2 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_DONE,
+              "adaptive 120fps: completes at 8.333 ms");
+
+        /* Uncapped (0) completes immediately regardless of elapsed time. */
+        cellGcmSetTargetFps(0);
+        check(cellGcmGetFlipPeriodNs() == 0ull, "adaptive: target FPS 0 sets 0 ns period");
+        g_now += 1000ull; /* 1 us later */
+        cellGcmResetFlipStatus();
+        flip_executed();
+        (void)cellGcmGetFlipStatus();
+        p = take_and_deliver();
+        check(p == 2 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_DONE,
+              "adaptive uncapped: completes immediately after 1 us");
+
+        /* Default (-1) respects guest HSYNC_WITH_NOISE (3 -> uncapped). */
+        cellGcmSetTargetFps(-1);
+        cellGcmSetFlipMode(CELL_GCM_DISPLAY_HSYNC_WITH_NOISE);
+        check(cellGcmGetFlipPeriodNs() == 0ull,
+              "adaptive: guest HSYNC_WITH_NOISE (3) uncaps period when no FPS limit is set");
+        cellGcmSetFlipMode(CELL_GCM_DISPLAY_VSYNC);
+        check(cellGcmGetFlipPeriodNs() == GCM_FLIP_PERIOD_NS,
+              "adaptive: guest VSYNC restores 60 Hz default period");
+    }
+
     printf("[gcm_flip_pacing %s] %s (%d failed)\n", adaptive ? "adaptive" : "fixed",
            fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

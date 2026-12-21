@@ -26,8 +26,9 @@ extern "C" {
  * -----------------------------------------------------------------------*/
 
 /* Flip modes */
-#define CELL_GCM_DISPLAY_HSYNC          1
-#define CELL_GCM_DISPLAY_VSYNC          2
+#define CELL_GCM_DISPLAY_HSYNC            1
+#define CELL_GCM_DISPLAY_VSYNC            2
+#define CELL_GCM_DISPLAY_HSYNC_WITH_NOISE 3
 
 /* Flip status */
 #define CELL_GCM_FLIP_STATUS_DONE       0
@@ -440,6 +441,12 @@ void cellGcmSetQueueHandler(CellGcmQueueHandler handler);
 /* Frequency / VBlank configuration */
 void cellGcmSetSecondVFrequency(u32 freq);
 void cellGcmSetVBlankFrequency(u32 freq);
+
+/* Host arbitrary frame-rate pacing override (0 = uncapped, >0 = target FPS,
+ * negative = default 60 Hz / respect guest HSYNC_WITH_NOISE). */
+void cellGcmSetTargetFps(s32 fps);
+s32  cellGcmGetTargetFps(void);
+u64  cellGcmGetFlipPeriodNs(void);
 
 /* User command */
 void cellGcmSetUserCommand(u32 cmd);

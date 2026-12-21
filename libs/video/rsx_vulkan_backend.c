@@ -119,7 +119,8 @@
  * headless run never depends on a driver that can present. */
 #define VK_WSI_INSTANCE_FNS(X) \
     X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
-    X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR)
+    X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
+    X(vkGetPhysicalDeviceSurfacePresentModesKHR)
 #define VK_WSI_DEVICE_FNS(X) \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)
@@ -2058,6 +2059,57 @@ static int vk_create_swapchain(void)
     for (size_t k = 0; k < 4; k++)
         if (caps.supportedCompositeAlpha & alphas[k]) { alpha = alphas[k]; break; }
 
+    /* Present mode selection:
+     * PS3RECOMP_VK_PRESENT_MODE = fifo | mailbox | immediate | fifo_relaxed
+     * Fallback env: PS3RECOMP_VSYNC / VENIDE_VSYNC = on|1 (fifo), mailbox (mailbox), off|0 (immediate).
+     * Default stays FIFO so existing setups keep strict vsync unless requested. */
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    {
+        const char* pm_env = getenv("PS3RECOMP_VK_PRESENT_MODE");
+        if (!pm_env || !*pm_env) pm_env = getenv("PS3RECOMP_VSYNC");
+        if (!pm_env || !*pm_env) pm_env = getenv("VENIDE_VSYNC");
+
+        VkPresentModeKHR pref[4] = {
+            VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR,
+            VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR,
+        };
+        int npref = 1;
+        if (pm_env && *pm_env) {
+            if (!strcmp(pm_env, "immediate") || !strcmp(pm_env, "off") || !strcmp(pm_env, "0")) {
+                pref[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                pref[1] = VK_PRESENT_MODE_MAILBOX_KHR;
+                pref[2] = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+                pref[3] = VK_PRESENT_MODE_FIFO_KHR;
+                npref = 4;
+            } else if (!strcmp(pm_env, "mailbox") || !strcmp(pm_env, "fast")) {
+                pref[0] = VK_PRESENT_MODE_MAILBOX_KHR;
+                pref[1] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                pref[2] = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+                pref[3] = VK_PRESENT_MODE_FIFO_KHR;
+                npref = 4;
+            } else if (!strcmp(pm_env, "fifo_relaxed") || !strcmp(pm_env, "adaptive")) {
+                pref[0] = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+                pref[1] = VK_PRESENT_MODE_FIFO_KHR;
+                npref = 2;
+            }
+        }
+        if (npref > 1 && pvkGetPhysicalDeviceSurfacePresentModesKHR) {
+            u32 npm = 0;
+            if (pvkGetPhysicalDeviceSurfacePresentModesKHR(s_vk.phys, s_vk.surface, &npm, NULL) == VK_SUCCESS && npm > 0) {
+                VkPresentModeKHR avail[16];
+                if (npm > 16) npm = 16;
+                if (pvkGetPhysicalDeviceSurfacePresentModesKHR(s_vk.phys, s_vk.surface, &npm, avail) == VK_SUCCESS) {
+                    int found = 0;
+                    for (int p = 0; p < npref && !found; p++) {
+                        for (u32 j = 0; j < npm; j++) {
+                            if (avail[j] == pref[p]) { present_mode = pref[p]; found = 1; break; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     VkSwapchainKHR old = s_vk.swapchain;
     VkSwapchainCreateInfoKHR sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -2067,7 +2119,7 @@ static int vk_create_swapchain(void)
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = alpha,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,   /* the one mode every driver has */
+        .presentMode = present_mode,
         .clipped = VK_TRUE, .oldSwapchain = old,
     };
     VkSwapchainKHR sc = VK_NULL_HANDLE;
@@ -2093,7 +2145,11 @@ static int vk_create_swapchain(void)
 
     s_vk.sc_extent = ext;
     s_vk.sc_count = n;
-    VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
+    const char* pm_name = present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR    ? "IMMEDIATE"    :
+                          present_mode == VK_PRESENT_MODE_MAILBOX_KHR      ? "MAILBOX"      :
+                          present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "FIFO_RELAXED" : "FIFO";
+    VK_LOG("window swapchain %ux%u, %u images, format %d, present=%s\n",
+           ext.width, ext.height, n, (int)fmt.format, pm_name);
     return 0;
 }
 
