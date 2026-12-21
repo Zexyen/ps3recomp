@@ -109,6 +109,7 @@ void spu_overlay_register_region_reloc(uint32_t, uint32_t, uint32_t, int);
 void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
 void spu_overlay_register_source(uint32_t, int);
 void spu_overlay_register_sig(const uint8_t sig[16], int);
+void spu_overlay_register_sig_reloc(const uint8_t sig[16], uint32_t span, uint32_t canon, int image_id);
 
 /* The lifted-code registry (spu_channels.c), which the test registers into. */
 typedef void (*test_spu_fn)(spu_context*);
@@ -421,6 +422,67 @@ static void test_reloc_regions(void)
     check(spu_lifted_lookup(c, 0x23450) == NULL, "reloc: the old placement is no longer resident");
     c->reloc_delta = 7;
     check(spu_lifted_lookup(c, 0x30000) == rl_fn0 && c->reloc_delta == 0x20000, "reloc: delta after placement change");
+    free(c);
+}
+
+static void srl_fn0(spu_context* c) { c->gpr[9]._u32[0] = 0x50; }
+static void srl_fn1(spu_context* c) { c->gpr[9]._u32[0] = 0x51; }
+static void test_sig_reloc_overlays(void)
+{
+    spu_context* c = calloc(1, sizeof *c);
+    if (!c) { check(0, "sig_reloc: allocate"); return; }
+    spu_context_init(c, 0);
+    c->image_id = 121;
+    spu_begin_image(145);
+    spu_register_function(0x80, srl_fn0);
+    spu_register_function(0xC0, srl_fn1);
+    spu_begin_image(0);
+
+    static const uint8_t sig[16] = {
+        0x42,0x11,0x22,0x33, 0x42,0x44,0x55,0x66,
+        0x42,0x77,0x88,0x99, 0x42,0xAA,0xBB,0xCC
+    };
+    spu_overlay_register_sig_reloc(sig, 0x6000, 0x80, 145);
+
+    /* Chunk 0 >= 512 B carrying sig at an arbitrary LSA, followed by contiguous chunk 1. */
+    memcpy(c->ls + 0x15000, sig, 16);
+    spu_overlay_note_get(c, 0x00800000u, c->ls + 0x15000, 0x4000);
+    check(c->resident_code[0].image_id == 145 && c->resident_code[0].canon == 0x80 &&
+          c->resident_code[0].lsa == 0x15000 && c->resident_code[0].size == 0x6000,
+          "sig_reloc: chunk 0 registers resident relocatable overlay");
+    spu_overlay_note_get(c, 0x00804000u, c->ls + 0x19000, 0x2000);
+    check(c->resident_code[0].image_id == 145 && c->resident_code[0].lsa == 0x15000,
+          "sig_reloc: contiguous continuation preserves residency");
+
+    c->reloc_delta = 0;
+    check(spu_lifted_lookup(c, 0x15000) == srl_fn0 && c->reloc_delta == 0x14F80,
+          "sig_reloc: entry resolves at canon + offset with delta");
+    c->reloc_delta = 0;
+    check(spu_lifted_lookup(c, 0x15040) == srl_fn1 && c->reloc_delta == 0x14F80,
+          "sig_reloc: second entry resolves with delta");
+
+    /* Put the plugin in slot 1 (leaving slot 0 empty) and move to a new LSA:
+     * must reuse slot 1 rather than duplicating into slot 0. */
+    memset(c->resident_code, 0, sizeof c->resident_code);
+    c->resident_code[1].lsa = 0x15000;
+    c->resident_code[1].size = 0x6000;
+    c->resident_code[1].source_ea = 0x00800000u;
+    c->resident_code[1].image_id = 145;
+    c->resident_code[1].canon = 0x80;
+    c->dcache_residency++;
+    memcpy(c->ls + 0x20000, sig, 16);
+    spu_overlay_note_get(c, 0x00810000u, c->ls + 0x20000, 0x1000);
+    check(c->resident_code[0].image_id == 0 && c->resident_code[1].image_id == 145 &&
+          c->resident_code[1].lsa == 0x20000,
+          "sig_reloc: relocation reuses existing slot even when earlier slot is free");
+    c->reloc_delta = 0;
+    check(spu_lifted_lookup(c, 0x20040) == srl_fn1 && c->reloc_delta == 0x1FF80,
+          "sig_reloc: relocated lookup uses new delta");
+
+    /* Overwriting [lsa, lsa + span) with an unrelated EA clears residency. */
+    spu_overlay_note_get(c, 0x00990000u, c->ls + 0x21000, 0x100);
+    check(c->resident_code[1].image_id == 0 && spu_lifted_lookup(c, 0x20000) == NULL,
+          "sig_reloc: unrelated GET into span clears residency");
     free(c);
 }
 
@@ -1103,6 +1165,7 @@ int main(void)
     test_smc_xori();
     test_resident_code_regions();
     test_reloc_regions();
+    test_sig_reloc_overlays();
     test_verified_resident_code_regions();
     test_registry_lookup_memo();
     test_resident_interpreter_rejoin();

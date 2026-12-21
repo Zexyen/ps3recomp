@@ -161,6 +161,12 @@ int spu_workload_dispatch_async_for_task(const uint8_t* image,
                                          uint32_t taskset_ea,
                                          uint32_t taskid);
 
+/* Register a position-independent overlay matched by its 16-byte header
+ * signature (e.g. FMOD codec/DSP plugins or flashMP3.pic copied to the heap
+ * before DMA into an arbitrary LS address). */
+void spu_overlay_register_sig_reloc(const uint8_t sig[16], uint32_t span,
+                                    uint32_t canon, int image_id);
+
 /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
 unsigned spu_workload_count(void);
 

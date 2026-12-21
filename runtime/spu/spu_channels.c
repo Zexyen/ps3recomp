@@ -1970,12 +1970,12 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
  * the image id its lifted functions were registered under. The MFC GET path
  * marks that overlay resident in the streaming context; dispatch retries a
  * primary-image miss against the resident overlay's registry. */
-typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span;
+typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; uint32_t sig_w0; int has_sig; uint32_t span;
                  uint32_t load_lsa; unsigned code_count; spu_overlay_code_segment* code;
                  uint32_t canon; } spu_ovl_src;
 /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
  * the same job code buffer at LS 0x4000, dispatched by content signature). */
-#define SPU_OVL_SRC_MAX 128
+#define SPU_OVL_SRC_MAX 256
 static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
 #define s_ovl_src_count g_spu_ovl_src_count
 /* Monotonic: published before any signature entry becomes visible through
@@ -1996,10 +1996,10 @@ static atomic_int s_ovl_has_sig;
  * removed, and an EA is inserted before the source count that publishes its
  * entry is release-stored. spu_overlay_note_get acquire-loads the count
  * before probing, so any entry the scan would visit is already in the set. */
-#define SPU_OVL_EA_SET 512u
+#define SPU_OVL_EA_SET 1024u
 static uint32_t s_ovl_ea_set[SPU_OVL_EA_SET];
 static uint8_t s_ovl_ea_used[SPU_OVL_EA_SET];
-static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 23; }
+static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 22; }
 static void spu_ovl_ea_add(uint32_t ea)
 {
     for (unsigned i = spu_ovl_ea_slot(ea), n = 0; n < SPU_OVL_EA_SET; ++n, i = (i + 1) & (SPU_OVL_EA_SET - 1)) {
@@ -2021,6 +2021,14 @@ static int spu_ovl_ea_known(uint32_t ea)
     return 1;   /* full (cannot happen): never filter */
 }
 
+static void spu_ovl_sig_bloom_add(const uint8_t sig[16])
+{
+    uint32_t w0;
+    memcpy(&w0, sig, 4);
+    uint32_t h = (w0 * 0x9E3779B1u) >> 24;
+    __atomic_fetch_or(&g_spu_ovl_sig_bloom[h >> 6], 1ull << (h & 63u), __ATOMIC_RELEASE);
+}
+
 void spu_overlay_register_source(uint32_t content_ea, int image_id)
 {
     if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
@@ -2029,6 +2037,7 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         s_ovl_src[s_ovl_src_count].has_sig = 0;
         s_ovl_src[s_ovl_src_count].canon = 0;
+        __atomic_store_n(&g_spu_ovl_has_ea, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }
 }
@@ -2221,10 +2230,33 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
         s_ovl_src[s_ovl_src_count].src_ea = 0;
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
+        memcpy(&s_ovl_src[s_ovl_src_count].sig_w0, sig, 4);
         s_ovl_src[s_ovl_src_count].has_sig = 1;
+        spu_ovl_sig_bloom_add(sig);
         atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
         __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }
+}
+
+void spu_overlay_register_sig_reloc(const uint8_t sig[16], uint32_t span,
+                                    uint32_t canon, int image_id)
+{
+    if (!sig || !span || !canon || canon >= SPU_LS_SIZE || span > SPU_LS_SIZE - canon ||
+        image_id <= 0 || s_ovl_src_count >= SPU_OVL_SRC_MAX)
+        return;
+    { static int s_off = -1; if (s_off < 0) { const char* e = getenv("SPU_RELOC_OFF"); s_off = e && e[0] == '1'; }
+      if (s_off) return; }
+    const int n = s_ovl_src_count;
+    memset(&s_ovl_src[n], 0, sizeof s_ovl_src[n]);
+    s_ovl_src[n].image_id = image_id;
+    memcpy(s_ovl_src[n].sig, sig, 16);
+    memcpy(&s_ovl_src[n].sig_w0, sig, 4);
+    s_ovl_src[n].has_sig = 1;
+    s_ovl_src[n].span = span;
+    s_ovl_src[n].canon = canon;
+    spu_ovl_sig_bloom_add(sig);
+    atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
+    __atomic_store_n(&s_ovl_src_count, n + 1, __ATOMIC_RELEASE);
 }
 
 /* Called from the MFC GET path after the copy: ls points at the JUST-COPIED
@@ -2306,21 +2338,39 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
      * signature can only force an unnecessary scan of the older snapshot. */
     if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) &&
         !spu_ovl_ea_known(ea)) return;
+    uint32_t ls_w0 = 0;
+    if (size >= 4) memcpy(&ls_w0, ls, 4);
     for (int i = 0; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
-        int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
+        int hit = o->has_sig ? (size >= 512 && o->sig_w0 == ls_w0 && memcmp(ls, o->sig, 16) == 0)
                              : (o->src_ea == ea);
         if (hit) {
             if (o->span) {
                 if (lsa + o->span > SPU_LS_SIZE) return;
                 /* Verified code was lifted for one load address. */
                 if (o->code && lsa != o->load_lsa) continue;
+                int pick = -1;
                 for (unsigned slot = 0; slot < 4; ++slot) {
-                    /* A relocatable image takes over its own previous placement's slot: each load
-                     * lands somewhere new, and stale copies would fill the slots. */
-                    if (ctx->resident_code[slot].image_id && ctx->resident_code[slot].lsa != lsa &&
-                        !(o->canon && ctx->resident_code[slot].image_id == o->image_id))
-                        continue;
+                    /* First reuse an existing slot for this address or for a previous
+                     * placement of this relocatable image, so moving it never leaves
+                     * a duplicate stale copy when an earlier slot happens to be free. */
+                    if (ctx->resident_code[slot].image_id &&
+                        (ctx->resident_code[slot].lsa == lsa ||
+                         (o->canon && ctx->resident_code[slot].image_id == o->image_id))) {
+                        pick = (int)slot;
+                        break;
+                    }
+                }
+                if (pick < 0) {
+                    for (unsigned slot = 0; slot < 4; ++slot) {
+                        if (!ctx->resident_code[slot].image_id) {
+                            pick = (int)slot;
+                            break;
+                        }
+                    }
+                }
+                if (pick >= 0) {
+                    unsigned slot = (unsigned)pick;
                     ctx->resident_code[slot].lsa = lsa;
                     ctx->resident_code[slot].size = o->span;
                     ctx->resident_code[slot].source_ea = ea;
@@ -3003,7 +3053,7 @@ void spu_indirect_branch(spu_context* ctx)
           uint32_t w0 = ((uint32_t)ctx->ls[p] << 24) | ((uint32_t)ctx->ls[p+1] << 16) |
                         ((uint32_t)ctx->ls[p+2] << 8) | ctx->ls[p+3];
           static int s_iu = -1;
-          if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = e ? 1 : 0; }
+          if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0; }
           if (s_iu && w0) {
               static int _n = 0;
               if (PS3_LOG_FIRST(_n, 8))

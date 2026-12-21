@@ -16,6 +16,7 @@
 #define SPU_COH_BITMAP_H
 
 #include <stdint.h>
+#include <string.h>
 
 /* selectany (a COMDAT "any": one definition kept, every object sees the same
  * variable) under MSVC and MinGW. MinGW's weak definition is a PE weak external
@@ -68,6 +69,17 @@ static inline int spu_coh_span_reserved(uint32_t a0, uint32_t a1)
 /* Shared overlay source count (updated by spu_channels.c when overlays are
  * registered). Lets mfc_do_transfer skip spu_overlay_note_get when 0. */
 SPU_COH_SHARED int g_spu_ovl_src_count = 0;
+SPU_COH_SHARED int g_spu_ovl_has_ea = 0;
+SPU_COH_SHARED uint64_t g_spu_ovl_sig_bloom[4] = {0, 0, 0, 0};
+
+static inline int spu_ovl_sig_maybe_match(const uint8_t* ls, uint32_t size)
+{
+    if (size < 512u) return 0;
+    uint32_t w0;
+    memcpy(&w0, ls, 4);
+    uint32_t h = (w0 * 0x9E3779B1u) >> 24;
+    return (int)((g_spu_ovl_sig_bloom[h >> 6] >> (h & 63u)) & 1ull);
+}
 
 #ifdef __cplusplus
 }

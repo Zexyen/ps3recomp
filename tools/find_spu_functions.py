@@ -545,6 +545,47 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
     return targets
 
 
+def collect_pic_ctor_fixup_targets(buf, shs, phs, code_start, code_end, insns_by_addr):
+    """Constructor/destructor and .fixup-relocated callback pointers in SPU PIC ELFs.
+
+    PIC plugins keep single-entry pointers in .ctors/.dtors/.data.rel.ro/.data
+    (too short for collect_function_pointer_tables' min_run=3). Each non-zero
+    word in .fixup names a 16-byte-aligned VA (high 28 bits) and a 4-bit
+    big-endian word mask (low 4 bits, bit 3 = offset +0 .. bit 0 = offset +12)
+    selecting relocated 32-bit pointers.
+    """
+    pt_loads = [(ph["vaddr"], ph["off"], ph["filesz"]) for ph in phs if ph.get("type") == 1]
+
+    def read_va_u32(va):
+        for p_va, p_off, p_fsz in pt_loads:
+            if p_va <= va and va + 4 <= p_va + p_fsz:
+                return be_u32(buf, p_off + (va - p_va))
+        return None
+
+    targets = set()
+    for sh in shs:
+        if sh["name"] in (".ctors", ".dtors", ".init_array", ".fini_array"):
+            end = min(sh["off"] + sh["size"], len(buf))
+            for o in range(sh["off"], end - 3, 4):
+                w = be_u32(buf, o)
+                if (w & 3) == 0 and code_start <= w < code_end and w in insns_by_addr:
+                    targets.add(w)
+        elif sh["name"] == ".fixup":
+            end = min(sh["off"] + sh["size"], len(buf))
+            for o in range(sh["off"], end - 3, 4):
+                f = be_u32(buf, o)
+                if f == 0:
+                    break
+                qaddr = f & ~0xF
+                mask = f & 0xF
+                for k in range(4):
+                    if mask & (8 >> k):
+                        w = read_va_u32(qaddr + k * 4)
+                        if w is not None and (w & 3) == 0 and code_start <= w < code_end and w in insns_by_addr:
+                            targets.add(w)
+    return targets
+
+
 # Kept for backwards compatibility / call-only counting.
 def collect_brsl_targets(insns):
     return {t for ins in insns if ins.mnemonic in ("brsl", "brasl")
@@ -653,17 +694,23 @@ def detect_functions(buf, base_override=None, verbose=True, raw=False):
     # hold a small constant cannot seed a bogus function.
     fptr_targets = collect_function_pointer_tables(
         buf, elf["phs"], code_start, code_end, insns_by_addr)
+    pic_targets = collect_pic_ctor_fixup_targets(
+        buf, elf["shs"], elf["phs"], code_start, code_end, insns_by_addr) if elf["shs"] else set()
     for t in (collect_link_register_targets(insns)
               | collect_computed_branch_targets(insns)
               | collect_jump_table_targets(insns, code, code_start, code_end)
               | collect_ila_continuation_targets(insns, code_start, code_end)
               | collect_duff_targets(insns, code_start, code_end)
-              | fptr_targets):
+              | fptr_targets
+              | pic_targets):
         if code_start <= t < code_end and (t & 3) == 0 and t in insns_by_addr:
             seed_starts.add(t)
     if fptr_targets and verbose:
         print(f"  {len(fptr_targets)} data function-pointer-table target(s): "
               f"{', '.join(f'0x{a:X}' for a in sorted(fptr_targets))}")
+    if pic_targets and verbose:
+        print(f"  {len(pic_targets)} PIC .ctors/.fixup target(s): "
+              f"{', '.join(f'0x{a:X}' for a in sorted(pic_targets))}")
 
     # Always cover the entry of the text segment itself (some images have no
     # entry point but a function at va 0).

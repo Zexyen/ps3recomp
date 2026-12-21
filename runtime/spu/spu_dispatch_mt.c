@@ -72,6 +72,26 @@ void spu_indirect_branch_mt(spu_context* ctx)
                   || pc == SPURS_TASKSET_PM_SYSCALL_LS
                   || ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID;
     if (!special) {
+        /* Bounded resident code regions first (mirrors spu_lifted_lookup_full):
+         * relocatable PIC plugins own their LS span and must not fall through
+         * to stale base-image entries. */
+        for (unsigned slot = 0; slot < 4; ++slot) {
+            if (ctx->resident_code[slot].image_id &&
+                pc >= ctx->resident_code[slot].lsa &&
+                pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+                if (ctx->resident_code[slot].verify_state)
+                    __attribute__((musttail)) return spu_indirect_branch(ctx);
+                const uint32_t canon = ctx->resident_code[slot].canon;
+                const uint32_t target = canon ? (pc - ctx->resident_code[slot].lsa + canon) : pc;
+                spu_dispatch_fn fn = spu_mt_lookup(target, ctx->resident_code[slot].image_id);
+                if (fn) {
+                    if (canon) ctx->reloc_delta = (int32_t)(ctx->resident_code[slot].lsa - canon);
+                    ctx->pc = pc;
+                    __attribute__((musttail)) return fn(ctx);
+                }
+                __attribute__((musttail)) return spu_indirect_branch(ctx);
+            }
+        }
         /* Resident overlay first (mirrors the full resolver): streamed plugin
          * code owns its LS range; base-image entries at the same address are
          * stale bytes and must lose. */

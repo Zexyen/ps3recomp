@@ -2732,29 +2732,11 @@ static inline u128 spu_xshw(u128 a) { return spu_xshw_ref(a); }
 static inline u128 spu_clz(u128 a) { return spu_clz_ref(a); }
 static inline u128 spu_xswd(u128 a) { return spu_xswd_ref(a); }
 static inline u128 spu_orx(u128 a) { return spu_orx_ref(a); }
-static inline u128 spu_gb(u128 a) {
-    static const uint8_t rev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
-    const int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(spu__xl(a), 31)));
-    return spu_pref_u32(rev4[m]);
-}
-static inline u128 spu_gbh(u128 a) {
-    const __m128i p = _mm_shuffle_epi8(spu__xl(a), _mm_setr_epi8(12, 14, 8, 10, 4, 6, 0, 2, -1, -1, -1, -1, -1, -1, -1, -1));
-    return spu_pref_u32((uint32_t)_mm_movemask_epi8(_mm_slli_epi16(p, 7)));
-}
-static inline u128 spu_gbb(u128 a) {
-    const __m128i p = _mm_shuffle_epi32(spu__xl(a), _MM_SHUFFLE(0, 1, 2, 3));
-    return spu_pref_u32((uint32_t)_mm_movemask_epi8(_mm_slli_epi16(p, 7)));
-}
-static inline u128 spu_fsm(u128 a) {
-    const __m128i bits = _mm_setr_epi32(8, 4, 2, 1);
-    const __m128i v = _mm_set1_epi32((int)(a._u32[0] & 0xFu));
-    return spu__xs(_mm_cmpeq_epi32(_mm_and_si128(v, bits), bits));
-}
-static inline u128 spu_fsmh(u128 a) {
-    const __m128i bits = _mm_setr_epi16(64, 128, 16, 32, 4, 8, 1, 2);
-    const __m128i v = _mm_set1_epi16((short)(a._u32[0] & 0xFFu));
-    return spu__xs(_mm_cmpeq_epi16(_mm_and_si128(v, bits), bits));
-}
+static inline u128 spu_gb(u128 a) { return spu_gb_ref(a); }
+static inline u128 spu_gbh(u128 a) { return spu_gbh_ref(a); }
+static inline u128 spu_gbb(u128 a) { return spu_gbb_ref(a); }
+static inline u128 spu_fsm(u128 a) { return spu_fsm_ref(a); }
+static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
 static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
 #endif
 

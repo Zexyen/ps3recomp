@@ -673,10 +673,25 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         }
         /* GET: main memory -> local store */
         memcpy(ls_ptr, ea_ptr, size);
-        /* Swappable-overlay tracking: skip external call when no overlays are registered. */
+        /* Swappable-overlay tracking: skip external call when no overlays are registered,
+         * or when only signature overlays exist and neither residency nor bloom matches. */
         if (__builtin_expect(__atomic_load_n(&g_spu_ovl_src_count, __ATOMIC_RELAXED) > 0, 0)) {
-            extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
-            spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
+            static int s_ovl_dump = -1;
+            if (__builtin_expect(s_ovl_dump < 0, 0)) {
+                const char* e = getenv("SPU_DUMP_OVL");
+                s_ovl_dump = (e && *e) ? 1 : 0;
+            }
+            uint32_t any_rc = (uint32_t)spu->resident_code[0].image_id |
+                              (uint32_t)spu->resident_code[1].image_id |
+                              (uint32_t)spu->resident_code[2].image_id |
+                              (uint32_t)spu->resident_code[3].image_id;
+            if (__builtin_expect(any_rc != 0 ||
+                                 __atomic_load_n(&g_spu_ovl_has_ea, __ATOMIC_RELAXED) != 0 ||
+                                 s_ovl_dump != 0 ||
+                                 spu_ovl_sig_maybe_match((const uint8_t*)ls_ptr, size), 0)) {
+                extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+                spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
+            }
         }
         if (__builtin_expect(mfc_diag_any(), 0)) {
             { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;

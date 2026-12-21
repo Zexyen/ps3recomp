@@ -124,7 +124,7 @@ int main(int argc,char** argv)
 {
     spu_context* c=fresh();
     if(argc>1 && !strcmp(argv[1],"full")){
-        for(unsigned i=0;i<128;++i)spu_overlay_register_source(0x70000000+i*0x10000,600+i);
+        for(unsigned i=0;i<SPU_OVL_SRC_MAX;++i)spu_overlay_register_source(0x70000000+i*0x10000,600+i);
         unsigned count=s_ovl_src_count;
         /* Rejection must occur before reading the inaccessible signature. */
         spu_overlay_register_sig((const uint8_t*)(uintptr_t)1,999);

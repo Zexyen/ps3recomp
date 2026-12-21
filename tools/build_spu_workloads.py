@@ -78,6 +78,44 @@ def is_spu_elf(b):
             and b[4] == 1 and b[5] == 2  # ELFCLASS32, ELFDATA2MSB
             and be16(b, 0x12) == 0x17)   # EM_SPU
 
+def inspect_spu_elf(b):
+    """Return (ph0_off, ph0_va, ph0_fsz, exec_end) for the first executable PT_LOAD."""
+    phoff = be32(b, 0x1C)
+    shoff = be32(b, 0x20)
+    phent = be16(b, 0x2A)
+    phnum = be16(b, 0x2C)
+    shent = be16(b, 0x2E)
+    shnum = be16(b, 0x30)
+    ph0 = None
+    for i in range(phnum):
+        o = phoff + i * phent
+        if o + 0x20 > len(b):
+            break
+        pt = be32(b, o)
+        po = be32(b, o + 0x04)
+        pv = be32(b, o + 0x08)
+        pfs = be32(b, o + 0x10)
+        pf = be32(b, o + 0x18)
+        if pt == 1 and (pf & 1):
+            ph0 = (po, pv, pfs)
+            break
+    if ph0 is None:
+        return None
+    po, pv, pfs = ph0
+    exec_end = 0
+    for i in range(shnum):
+        so = shoff + i * shent
+        if so + 0x18 > len(b):
+            break
+        sh_flags = be32(b, so + 0x08)
+        sh_addr = be32(b, so + 0x0C)
+        sh_size = be32(b, so + 0x14)
+        if (sh_flags & 4) and sh_size:
+            exec_end = max(exec_end, sh_addr + sh_size)
+    if exec_end <= pv:
+        exec_end = pv + pfs
+    return po, pv, pfs, exec_end
+
 def sanitize(name):
     s = re.sub(r"[^0-9A-Za-z_]", "_", name)
     if not s or s[0].isdigit():
@@ -137,6 +175,13 @@ def main():
                     help="Pass --return-entries --merge-chunks to spu_lifter.py for IMAGE "
                          "(discovered content name or 'ALL') -- needed for FMOD mixers "
                          "whose overlay plugins return into the middle of mixer functions")
+    ap.add_argument("--pic-overlays", action="store_true",
+                    help="Auto-detect PIC overlay SPU ELFs (exec PT_LOAD p_vaddr < 0x1000), "
+                         "lift them with --reloc --merge-chunks --code-end, and register "
+                         "them by 16-byte header signature via spu_overlay_register_sig_reloc()")
+    ap.add_argument("--extra-pic", action="append", default=[], metavar="PATH",
+                    help="Additional external PIC SPU ELF (e.g. flashMP3.pic) to lift with "
+                         "--reloc and register via spu_overlay_register_sig_reloc(). Repeatable.")
     ap.add_argument("--handled", metavar="JSON",
                     help="With --input: {sha256: reason} for discovered programs another path "
                          "already provides (an existing registration, an interpreter route). They "
@@ -161,14 +206,57 @@ def main():
         k, v = spec.split("=", 1)
         extra_funcs[k.strip()] = v.strip()
 
-    imgs = []  # (img, prefix, fingerprint, e_entry)
+    imgs = []      # (img, prefix, fingerprint, e_entry)
+    pic_imgs = []  # (img, prefix, sig16, span, canon)
     text_fps = {}  # img -> executable-segment fingerprint
+    ret_entries = set(args.return_entries or [])
+    used_names = set()
+
+    def lift_pic(e_path, img, b):
+        info = inspect_spu_elf(b)
+        if not info:
+            print(f"[build_spu_workloads] skip PIC ELF without executable PT_LOAD: {e_path}")
+            return
+        ph0_off, ph0_va, ph0_fsz, exec_end = info
+        if ph0_fsz < 16 or ph0_off + 16 > len(b):
+            print(f"[build_spu_workloads] skip PIC ELF too short for signature: {e_path}")
+            return
+        prefix = sanitize(img) + "_"
+        outdir = os.path.join(args.lifted, img)
+        srcc = os.path.join(outdir, "spu_recomp.c")
+        canon = ph0_va
+        code_end = exec_end
+        span = ((code_end - canon) + 15) & ~15
+        sig = b[ph0_off:ph0_off + 16]
+        if not args.skip_lift and (args.relift or not os.path.exists(srcc)):
+            os.makedirs(outdir, exist_ok=True)
+            cmd = [sys.executable, args.lifter, e_path, "--auto-functions", e_path,
+                   "--reloc", "--merge-chunks", "--code-end", hex(code_end),
+                   "--symbol-prefix", prefix, "-o", outdir]
+            if img in extra_funcs:
+                cmd += ["--extra-funcs", extra_funcs[img]]
+                print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
+            if ("ALL" in ret_entries) or (img in ret_entries):
+                cmd += ["--return-entries"]
+            print(f"[build_spu_workloads] LIFT-PIC {img}  (prefix {prefix}, canon=0x{canon:X}, code_end=0x{code_end:X}, span=0x{span:X})")
+            if subprocess.run(cmd).returncode != 0:
+                sys.exit(f"[build_spu_workloads] PIC lift FAILED for {img}")
+        debase_includes(os.path.join(outdir, "spu_recomp.h"))
+        debase_includes(srcc)
+        pic_imgs.append((img, prefix, sig, span, canon))
+        used_names.add(img)
+
     for e in elfs:
         b = open(e, "rb").read()
         if not is_spu_elf(b):
             print(f"[build_spu_workloads] skip non-SPU ELF: {e}")
             continue
         img = os.path.splitext(os.path.basename(e))[0]
+        if args.pic_overlays:
+            info = inspect_spu_elf(b)
+            if info and info[1] < 0x1000 and info[2] >= 16:
+                lift_pic(e, img, b)
+                continue
         prefix = sanitize(img) + "_"
         outdir = os.path.join(args.lifted, img)
         srcc = os.path.join(outdir, "spu_recomp.c")
@@ -180,8 +268,11 @@ def main():
             if img in extra_funcs:
                 cmd += ["--extra-funcs", extra_funcs[img]]
                 print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
-            if args.merge_chunks:
+            if args.merge_chunks or ("ALL" in ret_entries) or (img in ret_entries):
                 cmd += ["--merge-chunks"]
+            if ("ALL" in ret_entries) or (img in ret_entries):
+                cmd += ["--return-entries"]
+                print(f"[build_spu_workloads] {img}: --return-entries enabled")
             if args.const_rodata:
                 cmd += ["--const-rodata"]
             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
@@ -196,8 +287,19 @@ def main():
         e_entry = be32(b, 0x18)
         imgs.append((img, prefix, fnv1a64(b[:sz]), e_entry))
         text_fps[img] = text_fp(b)
+        used_names.add(img)
 
-    if not imgs:
+    for e in (args.extra_pic or []):
+        if not os.path.isfile(e):
+            sys.exit(f"[build_spu_workloads] --extra-pic not found: {e}")
+        b = open(e, "rb").read()
+        if not is_spu_elf(b):
+            sys.exit(f"[build_spu_workloads] --extra-pic is not a valid SPU ELF: {e}")
+        stem = sanitize(os.path.splitext(os.path.basename(e))[0])
+        img = stem if stem not in used_names else f"pic_{stem}"
+        lift_pic(e, img, b)
+
+    if not imgs and not pic_imgs:
         sys.exit("[build_spu_workloads] no SPU images lifted")
 
     # Verify each registered entry symbol actually exists in the lifted header.
@@ -208,13 +310,14 @@ def main():
             print(f"[build_spu_workloads] WARNING: entry symbol {sym} not found for {img} "
                   f"(e_entry=0x{ent:X}); registration may not link")
 
-    write_registry(args, imgs, text_fps)
+    write_registry(args, imgs, text_fps, pic_imgs=pic_imgs)
 
 
-def write_registry(args, imgs, text_fps, image_ids=None):
+def write_registry(args, imgs, text_fps, image_ids=None, pic_imgs=None):
+    pic_imgs = pic_imgs or []
     L = []
     L.append(f"/* {os.path.basename(args.out)} -- GENERATED by tools/build_spu_workloads.py.")
-    L.append(f" * Registers the {len(imgs)} lifted SPU images of \"{args.title}\" with the workload")
+    L.append(f" * Registers the {len(imgs)} lifted SPU images and {len(pic_imgs)} relocatable PIC overlay(s) of \"{args.title}\" with the workload")
     L.append(" * dispatch registry (by FNV-1a-64 image fingerprint) and populates each image's")
     L.append(" * indirect-branch table under a distinct image id. cellSpurs AddWorkload/")
     L.append(" * CreateTask/RunJobChain call spu_workload_dispatch(), which fingerprints the")
@@ -229,15 +332,27 @@ def write_registry(args, imgs, text_fps, image_ids=None):
     for img, prefix, fp, ent in imgs:
         L.append(f"extern void {prefix}spu_func_{ent:08X}(spu_context*);")
         L.append(f"extern void {prefix}spu_recomp_register(void);")
+    for img, prefix, sig, span, canon in pic_imgs:
+        L.append(f"extern void {prefix}spu_recomp_register(void);")
     L.append("")
     L.append(f"void {args.register_fn}(void)")
     L.append("{")
+    next_id = 1
     for index, (img, prefix, fp, ent) in enumerate(imgs, 1):
         i = image_ids[img] if image_ids else index
+        if i >= next_id:
+            next_id = i + 1
         L.append(f"    spu_begin_image({i}); {prefix}spu_recomp_register();")
         L.append(f"    spu_workload_register_img(0x{fp:016X}ULL, {prefix}spu_func_{ent:08X}, {i}, \"{img}\");")
         if text_fps.get(img):  # same entry, keyed by the text segment (raw SPU proxy-DMA load)
             L.append(f"    spu_workload_register_img(0x{text_fps[img]:016X}ULL, {prefix}spu_func_{ent:08X}, {i}, \"{img}.text\");")
+    for img, prefix, sig, span, canon in pic_imgs:
+        i = next_id
+        next_id += 1
+        sig_bytes = ", ".join(f"0x{x:02X}" for x in sig)
+        L.append(f"    spu_begin_image({i}); {prefix}spu_recomp_register();")
+        L.append(f"    {{ static const uint8_t sig_{i}[16] = {{ {sig_bytes} }}; /* {img} */")
+        L.append(f"      spu_overlay_register_sig_reloc(sig_{i}, 0x{span:X}u, 0x{canon:X}u, {i}); }}")
     L.append("    spu_begin_image(0);")
     L.append("}")
     if args.constructor:
@@ -251,7 +366,7 @@ def write_registry(args, imgs, text_fps, image_ids=None):
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     open(args.out, "w", encoding="utf-8", newline="\n").write("\n".join(L))
-    print(f"[build_spu_workloads] wrote {args.out} with {len(imgs)} images "
+    print(f"[build_spu_workloads] wrote {args.out} with {len(imgs)} images and {len(pic_imgs)} PIC overlay(s) "
           f"(register fn: {args.register_fn}{', +constructor' if args.constructor else ''})")
 
 if __name__ == "__main__":
