@@ -357,6 +357,12 @@ static int spu_step(spu_context* ctx) {
 
 uint32_t g_spu_interp_last_pc = 0;
 uint64_t g_spu_interp_steps   = 0;
+/* 256-bit bitmap of 1 KiB LS pages containing at least one registered lifted
+ * function (populated by spu_register_lifted_fn in spu_channels.c). Lets
+ * spu_interp_run_until skip calling spu_lifted_lookup on unlifted pages
+ * (e.g. FMOD's PIC DSP plugins) when no relocatable overlay is resident. */
+uint64_t g_spu_lifted_pages[4] = {0, 0, 0, 0};
+uint32_t g_spu_lifted_pages_active = 0;
 
 /* Call-trace ring buffer for diagnosing SPU asserts (env SPU_CALLTRACE). */
 #define SPU_TRACE_N 32
@@ -472,6 +478,8 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
     static int _g1in=0;
     uint32_t ring[64]; int rc=0, rn=0;
+    uint32_t last_residency = ~0u;
+    int has_reloc_code = 0;
     for (;;) {
         /* Match the lifted path: only synthetic HLE tasks may bypass the
          * resident policy. Real tasksets also store 0xA70 in their API table.
@@ -493,7 +501,25 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
          * another image's functions that happen to share an LS address. */
         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
+        if (ctx->image_id >= 0) {
+            if (stop_lsa && ctx->pc == stop_lsa) {
+                g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc;
+            }
+            if (__builtin_expect(ctx->dcache_residency != last_residency, 0)) {
+                last_residency = ctx->dcache_residency;
+                has_reloc_code = 0;
+                for (unsigned s = 0; s < 4; ++s)
+                    if (ctx->resident_code[s].image_id && ctx->resident_code[s].canon) {
+                        has_reloc_code = 1; break;
+                    }
+            }
+            const uint32_t pg = (ctx->pc & SPU_LS_MASK) >> 10;
+            if ((!g_spu_lifted_pages_active || has_reloc_code ||
+                 ((g_spu_lifted_pages[pg >> 6] >> (pg & 63u)) & 1ull)) &&
+                spu_lifted_lookup(ctx, ctx->pc)) {
+                g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc;
+            }
+        }
         g_spu_interp_last_pc = ctx->pc;
         if (_g1>0) {
             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);

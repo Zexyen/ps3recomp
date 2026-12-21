@@ -152,6 +152,15 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea);
 
+/* Thread-safe variant that passes the owning taskset EA and task slot ID
+ * directly instead of reading the shared g_ydkj_real_taskset_ea/taskid globals
+ * (which race when concurrent PPU threads create tasksets/tasks). */
+int spu_workload_dispatch_async_for_task(const uint8_t* image,
+                                         uint32_t image_size,
+                                         uint32_t args_ea,
+                                         uint32_t taskset_ea,
+                                         uint32_t taskid);
+
 /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
 unsigned spu_workload_count(void);
 

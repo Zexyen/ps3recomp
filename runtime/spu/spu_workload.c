@@ -282,7 +282,7 @@ static uint64_t spu_workload_content_hash(const uint8_t* p, size_t n)
 }
 static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
 {
-    enum { SLOTS = 8 };
+    enum { SLOTS = 64 };
     static struct { const uint8_t* image; size_t n; uint64_t content, fp; } s_fp[SLOTS];
     static unsigned s_next;
 #ifdef _WIN32
@@ -644,8 +644,8 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
     for (int i = 0; i < n_start; i++) {
         fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
                         "(after task %u exited)\n", start_t[i], taskset_ea, start_elf[i], done_task);
-        g_ydkj_real_taskset_ea = taskset_ea; g_ydkj_real_taskid = start_t[i];
-        spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]);
+        spu_workload_dispatch_async_for_task(vm_base + start_elf[i], (uint32_t)start_sz[i],
+                                             start_ctx[i], taskset_ea, start_t[i]);
     }
     s_ts_held = 0; ts_unlock();
 }
@@ -857,9 +857,12 @@ static void spu_async_run(spu_async_job* j)
                  * both audio tasks run task 1's descriptor). */
                 if (j->taskset_ea) {
                     spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);
-                    fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
-                            "taskset=0x%08X task=%u\n", j->image_id,
-                            j->taskset_ea, j->taskid); fflush(stderr);
+                    static int _n = 0;
+                    if (PS3_LOG_FIRST(_n, 16) || ps3_log_verbose()) {
+                        fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
+                                "taskset=0x%08X task=%u\n", j->image_id,
+                                j->taskset_ea, j->taskid); fflush(stderr);
+                    }
                 }
             }
             /* ---- Bink-layer probe + real-policy A/B (image 3 = binkspu) ----
@@ -997,8 +1000,10 @@ static void spu_async_run(spu_async_job* j)
                   FILE* f = fopen(path, "wb");
                   if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
                       fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
-            fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
-                    "(job ran to completion, did not loop)\n", j->image_id, rc);
+            { static int _n = 0;
+              if (PS3_LOG_FIRST(_n, 16) || ps3_log_verbose())
+                  fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+                          "(job ran to completion, did not loop)\n", j->image_id, rc); }
             spu_serial_release();
             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
         }
@@ -1062,11 +1067,59 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
 {
     if (!image || image_size == 0) return 0;
 
-    uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
+    /* Per-thread fast lookup cache: avoids locking s_fp_lock and scanning
+     * s_registry[] on every Edge Geometry job (~25k+/s across 4 workers). */
+#if defined(_MSC_VER)
+    static __declspec(thread) struct {
+#else
+    static __thread struct {
+#endif
+        const uint8_t* image; uint32_t size; uint64_t content;
+        spu_lifted_entry_fn fn; int image_id; uint64_t fp;
+    } t_job_cache[4];
+#if defined(_MSC_VER)
+    static __declspec(thread) unsigned t_job_cache_next;
+#else
+    static __thread unsigned t_job_cache_next;
+#endif
+    /* Fast 4-qword spot signature to avoid hashing 44 KB byte-by-byte on every
+     * Edge Geometry job dispatch (~60k/s) while still detecting reloaded buffers. */
+    uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    if (image_size >= 8u) {
+        memcpy(&q0, image, 8);
+        memcpy(&q1, image + (image_size / 3u), 8);
+        memcpy(&q2, image + ((image_size * 2u) / 3u), 8);
+        memcpy(&q3, image + image_size - 8u, 8);
+    }
+    const uint64_t content = q0 ^ (q1 * 0x9E3779B97F4A7C15ull) ^
+                             (q2 * 0xBF58476D1CE4E5B9ull) ^ (q3 * 0x94D049BB133111EBull) ^
+                             (uint64_t)image_size;
     spu_lifted_entry_fn fn = NULL;
     int image_id = 0;
-    for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    uint64_t fp = 0;
+    for (unsigned k = 0; k < 4u; k++) {
+        if (t_job_cache[k].image == image && t_job_cache[k].size == image_size &&
+            t_job_cache[k].content == content) {
+            fn = t_job_cache[k].fn;
+            image_id = t_job_cache[k].image_id;
+            fp = t_job_cache[k].fp;
+            break;
+        }
+    }
+    if (!fn) {
+        fp = spu_workload_fingerprint_cached(image, image_size);
+        for (unsigned i = 0; i < s_registry_count; i++)
+            if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+        if (fn) {
+            unsigned slot = t_job_cache_next++ & 3u;
+            t_job_cache[slot].image = image;
+            t_job_cache[slot].size = image_size;
+            t_job_cache[slot].content = content;
+            t_job_cache[slot].fn = fn;
+            t_job_cache[slot].image_id = image_id;
+            t_job_cache[slot].fp = fp;
+        }
+    }
     if (!fn) {
         /* Capped: an unlifted job a title dispatches every frame (Tornado
          * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
@@ -1197,6 +1250,14 @@ static volatile uint32_t s_parked_obj[SPU_PARKED_MAX];  /* LS[0x2FD0] wait objec
  *    first-free, so it stays at the peak number of tasks parked at once. */
 static volatile int s_parked_count;
 static volatile int s_parked_hw;
+/* Monotonic 64-bit bloom filter of 128-byte lines watched by spu_taskset_line_committed
+ * (registered taskset bases + parked taskset signalled lines). Rejects ~97% of
+ * unrelated PUTLLC commits in 1 load + 1 bit-test without touching s_tasksets/s_parked. */
+static volatile uint64_t s_taskset_line_bloom;
+static inline void spu_taskset_bloom_add(uint32_t line)
+{
+    __atomic_fetch_or(&s_taskset_line_bloom, 1ull << ((line >> 7) & 63u), __ATOMIC_RELEASE);
+}
 
 /* Tasks that have waited for a signal at least once: they work in rounds, a
  * signal starts one and the next WAIT_SIGNAL ends it. A task that never waits
@@ -1258,6 +1319,7 @@ void spu_taskset_parked_add(uint32_t taskset_ea, uint32_t taskId, uint32_t wait_
             if (!__atomic_compare_exchange_n(&s_parked[i], &expect, key, 0,
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
             s_parked_obj[i] = wait_obj;
+            spu_taskset_bloom_add((taskset_ea + CSTS_SIGNALLED) & ~127u);
             __atomic_fetch_add(&s_parked_count, 1, __ATOMIC_RELAXED);
             return;
         }
@@ -1384,12 +1446,15 @@ static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
     spu_lockline_unlock();
 }
 
+static volatile int s_sig_waiters = 0;
+
 /* Wake WAIT_SIGNAL sleepers when the signalled line is written, including by
  * guest SPU/PPU atomics that bypass spu_taskset_signal_task. Coherence calls
  * this with lock-line held; the guest bit remains the only predicate. */
 static void spu_taskset_wake_written(void* opaque)
 {
     (void)opaque;
+    if (!__atomic_load_n(&s_sig_waiters, __ATOMIC_SEQ_CST)) return;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     WakeAllConditionVariable(&s_sig_cv);
@@ -1465,12 +1530,15 @@ void spu_taskset_register(uint32_t ea)
     for (int i = 0; i < n; i++) if (s_tasksets[i] == ea) return;
     if (n < SPU_TASKSETS_MAX) {
         s_tasksets[n] = ea;
+        spu_taskset_bloom_add(ea & ~127u);
         __atomic_store_n(&s_n_tasksets, n + 1, __ATOMIC_RELEASE);
     }
 }
 
 void spu_taskset_line_committed(uint32_t line)
 {
+    if (!(__atomic_load_n(&s_taskset_line_bloom, __ATOMIC_RELAXED) & (1ull << ((line >> 7) & 63u))))
+        return;
     /* A commit to a taskset's first line (its bitsets) may have created a
      * task: start whatever is enabled, ready or pending, and not running. */
     {
@@ -1556,6 +1624,14 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      * keeps the block-forever behaviour. Reversible, opt-in. */
     unsigned drain = 0; { const char* e = ps3_env_once("LBP_WS_DRAIN"); if (e) { drain = (unsigned)atoi(e); if (!drain) drain = 1; } }
     int drained = 0;
+    /* Fast path: if our signal bit is already set (e.g. a fast Edge Geometry
+     * worker already signalled us before we reached WAIT_SIGNAL), consume it
+     * without registering a coherence watch or touching s_sig_lock. */
+    if (spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
+        spu_signalled_update(taskset_ea, taskId, 0);
+        { extern unsigned long long ps3_ms_now(void); s_wait_exit_ms = ps3_ms_now(); }
+        return 0;
+    }
     /* Release the global SPU-serial lock while parked so another SPU task can
      * run (and possibly signal us); re-acquired before returning to resume. */
     spu_serial_release();
@@ -1563,6 +1639,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     spu_lockline_lock();
     spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
     spu_lockline_unlock();
+    __atomic_fetch_add(&s_sig_waiters, 1, __ATOMIC_SEQ_CST);
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
@@ -1589,6 +1666,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     }
     pthread_mutex_unlock(&s_sig_lock);
 #endif
+    __atomic_fetch_sub(&s_sig_waiters, 1, __ATOMIC_RELEASE);
     spu_lockline_lock();
     spu_coh_watch_remove(&watch);
     spu_lockline_unlock();
@@ -1605,6 +1683,17 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
 
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea)
+{
+    extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+    return spu_workload_dispatch_async_for_task(
+        image, image_size, args_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid);
+}
+
+int spu_workload_dispatch_async_for_task(const uint8_t* image,
+                                         uint32_t image_size,
+                                         uint32_t args_ea,
+                                         uint32_t taskset_ea,
+                                         uint32_t taskid)
 {
     if (!image || image_size == 0) return 0;
 
@@ -1645,12 +1734,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     if (!j) return 0;
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
-    /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask
-     * set the globals for THIS task). Reading them later in the async thread races
-     * the next CreateTask overwriting the single-slot globals -- with two audio
-     * tasks that made both run task 1's descriptor. */
-    { extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-      j->taskset_ea = g_ydkj_real_taskset_ea; j->taskid = g_ydkj_real_taskid; }
+    j->taskset_ea = taskset_ea; j->taskid = taskid;
     /* Mark the task running NOW, not when its thread starts: in that gap another
      * task's exit saw it ready-but-not-running and started it a second time
      * (Twisted Metal's level-load inflate tasks each ran twice, concurrently). */
@@ -1669,9 +1753,11 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
         if ((j->r3[0] >> 16) == 0x40) j->have_r3 = 1;   /* valid marker */
     }
 
-    fprintf(stderr,
-        "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
-        (unsigned long long)fp, args_ea, image_id);
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 16) || ps3_log_verbose())
+          fprintf(stderr,
+              "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
+              (unsigned long long)fp, args_ea, image_id); }
     if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
         static int _d=0; if (PS3_LOG_FIRST(_d, 1)) {
             /* Dump a larger window of the task context buffer + scan for any word

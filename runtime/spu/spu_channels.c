@@ -237,16 +237,37 @@ void spu_stop(spu_context* ctx)
     if (s_halt) spu_halt(ctx);
 }
 
-/* SPU_FLOAT_RZ=1: SPU code runs with FPCR at round toward zero with flush-to-zero, so the
- * single-precision helpers take their native form (spu_helpers.h, spu__nv_rz). The mode is set
- * on entry to spu_run_with_halt and the caller's FPCR is put back on the way out: a run can
- * happen synchronously on a PPU thread (a workload dispatched from the PPU caller), whose
- * lifted floating point must keep round to nearest with denormals. Double precision restores
- * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
- * Returns the FPCR to restore, or ~0 when nothing was changed. */
+/* SPU_FLOAT_RZ=1: SPU code runs with round toward zero + flush-to-zero (+ DAZ on x86), so the
+ * single-precision helpers take their native form (spu_helpers.h, spu__nv_rz / spu__x8_rz). The
+ * mode is set on entry to spu_run_with_halt and the caller's control register is put back on the
+ * way out: a run can happen synchronously on a PPU thread (a workload dispatched from the PPU
+ * caller), whose lifted floating point must keep round to nearest with denormals. Double precision
+ * restores the default around itself inside a run.
+ * Returns the prior control register to restore, or ~0 when nothing was changed. */
+#if defined(_MSC_VER)
+__declspec(thread) int g_spu_rz_active;
+#else
+__thread int g_spu_rz_active;
+#endif
+
+void spu_float_mode_pin_thread(void)
+{
+#if defined(__x86_64__) && defined(__SSE2__) && !defined(SPU_SCALAR_HELPERS)
+    uint32_t v;
+    __asm__ volatile("stmxcsr %0" : "=m"(v));
+    uint32_t nv = v | 0xE040u;
+    __asm__ volatile("ldmxcsr %0" :: "m"(nv));
+    g_spu_rz_active = 1;
+#endif
+}
+
 static uint64_t spu_float_mode_enter(void)
 {
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+#if (defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)) || \
+    (defined(__x86_64__) && defined(__SSE2__) && !defined(SPU_SCALAR_HELPERS))
+#if defined(__x86_64__)
+    if (__builtin_expect(g_spu_rz_active, 0)) return ~0ull;
+#endif
     static int s_on = -1;
     int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
     if (on < 0) {
@@ -255,11 +276,21 @@ static uint64_t spu_float_mode_enter(void)
         __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
     }
     if (!on) return ~0ull;
+#if defined(__aarch64__)
     uint64_t v;
     __asm__ volatile("mrs %0, fpcr" : "=r"(v));
     if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
     __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
     return v;
+#else
+    uint32_t v;
+    __asm__ volatile("stmxcsr %0" : "=m"(v));
+    if ((v & 0xE040u) == 0xE040u) return ~0ull;
+    uint32_t nv = v | 0xE040u; /* FTZ (bit 15) | RZ (bits 14:13) | DAZ (bit 6) */
+    __asm__ volatile("ldmxcsr %0" :: "m"(nv));
+    g_spu_rz_active = 1;
+    return (uint64_t)v;
+#endif
 #else
     return ~0ull;
 #endif
@@ -268,6 +299,12 @@ static void spu_float_mode_leave(uint64_t outer)
 {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
     if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
+#elif defined(__x86_64__) && defined(__SSE2__) && !defined(SPU_SCALAR_HELPERS)
+    if (outer != ~0ull) {
+        uint32_t v = (uint32_t)outer;
+        g_spu_rz_active = 0;
+        __asm__ volatile("ldmxcsr %0" :: "m"(v));
+    }
 #else
     (void)outer;
 #endif
@@ -513,7 +550,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
 
 void spu_mfc_release(spu_context* ctx)
 {
-    if (!ctx) return;
+    if (!ctx || !__atomic_load_n(&s_mfc_slots, __ATOMIC_ACQUIRE)) return;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
     for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
         if ((*link)->ctx != ctx) continue;
@@ -524,6 +561,33 @@ void spu_mfc_release(spu_context* ctx)
         break;
     }
     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+}
+
+/* Reset a persistent thread-local context's MFC engine in place without taking
+ * the global exclusive lock, freeing/reallocating, or invalidating every other
+ * SPU thread's TLS MFC cache (spurs_job.c runs ~23k Edge jobs/s on the same
+ * TLS s_job_ctx per worker). */
+void spu_mfc_reset(spu_context* ctx)
+{
+    if (!ctx) return;
+    if (spu_mfc_cache_enabled()) {
+        uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
+        if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
+            ctx == s_mfc_recent.ctx && s_mfc_recent.engine) {
+            mfc_engine_init(s_mfc_recent.engine);
+            return;
+        }
+    }
+    if (!__atomic_load_n(&s_mfc_slots, __ATOMIC_ACQUIRE)) return;
+    AcquireSRWLockShared(&s_mfc_claim_lock);
+    for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) {
+        if (slot->ctx == ctx) {
+            mfc_engine_init(&slot->mfc);
+            if (spu_mfc_cache_enabled()) spu_mfc_cache_remember(ctx, &slot->mfc);
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&s_mfc_claim_lock);
 }
 
 /* Exit safety net for contexts unwound off a departing thread's stack.
@@ -583,6 +647,18 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
 #define SPU_JOB_RETURN_LS   0x3FF00u
 
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
+static inline int spu_atomic_diag_any(void)
+{
+    static int s_any = -1;
+    if (__builtin_expect(s_any < 0, 0)) {
+        s_any = (getenv("SPU_POLLTRACE") || getenv("SPU_ATOMTRACE") ||
+                 getenv("SPU_ATOM_EA") || getenv("SPU_LLARWATCH") ||
+                 getenv("SPU_LOCKGUARD") || getenv("SPU_PUTLLC_WHY") ||
+                 getenv("YDKJ_CRI_CHAIN")) ? 1 : 0;
+    }
+    return s_any;
+}
+
 static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
     /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
@@ -604,6 +680,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
     uint8_t* ls  = &ctx->ls[lsa];
     uint8_t* mem = vm_base + ea;
 
+    if (__builtin_expect(spu_atomic_diag_any(), 0)) {
     { static int s_t = -1; if (s_t < 0) s_t = getenv("SPU_POLLTRACE") ? 1 : 0;
       if (s_t) { static uint64_t s_n = 0; static uint32_t s_lastea = 0;
         if ((++s_n % 2000000) == 0 || ea != s_lastea) {
@@ -645,6 +722,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
             #undef TW
         }
       } }
+    }
 
     /* Guard atomic line ops against an uncommitted/garbage EA (e.g. a SPURS
      * policy computing a lock-line address from an incomplete instance context).
@@ -664,6 +742,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         return 1;
     }
 
+    if (__builtin_expect(spu_atomic_diag_any(), 0)) {
     /* SPU_ATOM_EA=<hex>: log every lock-line atomic touching that EA`s 128B line.
      * SPU_ATOM_FULL=1 additionally dumps 32 bytes of the line before and after.
      *
@@ -705,6 +784,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
               fprintf(stderr, "%s\n", buf); fflush(stderr);
           }
       } }
+    }
     /* Bink sync-line atomic trace (armed by the PPU-side producer probe). */
     { extern uint32_t g_barrier_sync_watch;
       uint32_t b = g_barrier_sync_watch;
@@ -786,31 +866,13 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
         if (!llar_fast) spu_lockline_unlock();
-        /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
-         * used and the first word as it lands in BOTH places.
-         *
-         * The deadlock this settles: at a freeze the reservation snapshot holds
-         * the fresh produced value (0xC9) while the SPU's local-store mirror
-         * still holds the stale one (0xC8) -- and the compare reads the mirror.
-         * Both memcpys above copy from the same `mem`, so that can only happen
-         * if `lsa` was not where the SPU asked. Reading ctx->mfc_lsa from a
-         * later poll cannot prove it (by then the SPU has issued other DMA and
-         * overwritten the field, which is exactly the compare-two-moments
-         * mistake that has cost this port ten retractions). So log it HERE, at
-         * the GETLLAR, with the word that actually landed. */
+        if (__builtin_expect(spu_atomic_diag_any(), 0)) {
         { static int s_lw2 = -2; static uint32_t s_lwea;
           if (s_lw2 == -2) { const char* e6 = getenv("SPU_LLARWATCH");
                              s_lw2 = e6 ? 1 : 0;
                              s_lwea = e6 ? (uint32_t)strtoul(e6, 0, 16) & ~127u : 0u; }
           if (s_lw2 && (ea & ~127u) == s_lwea) {
               static unsigned long ln;
-              /* A histogram of the LSAs this line's GETLLARs use, not a
-               * sample of them. resv_line has exactly one writer -- this
-               * GETLLAR -- and it copies to &ls[mfc_lsa] from the same source,
-               * so a snapshot that is fresh while LS 0x10800 is stale can only
-               * mean some GETLLAR ran with a DIFFERENT mfc_lsa. Sampling every
-               * 256th hit would miss exactly those. Count them all and print
-               * every LSA seen. */
               { static uint32_t seen[8]; static unsigned long cnt[8]; static int ns;
                 int f = -1;
                 for (int z = 0; z < ns; z++) if (seen[z] == lsa) { f = z; break; }
@@ -841,41 +903,29 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                   fflush(stderr);
               }
           } }
+        }
         return 1;
 
     case MFC_PUTLLC_CMD:
         g_spu_putllc_count++;   /* run-scoped delta read by the PM flow trace */
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
-          if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
+          if (__builtin_expect(b != 0, 0) && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         spu_lockline_lock();
         if (ctx->resv_valid && ctx->resv_ea == ea &&
             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
-            { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
-              spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
+            if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+                extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC");
+            }
             memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
-            /* A committing PUTLLC is a line write like any other, so every
-             * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
-             * Silent, this is the same lost update the PPU half was added to
-             * close, with an SPU on the writing side: a peer is never told to
-             * re-read, so it goes on polling a line it believes it still owns,
-             * and a peer parked on RdEventStat sleeps through the commit it
-             * was waiting for.
-             *
-             * Our own reservation is dropped FIRST so the notify does not
-             * raise a self-LR: hardware CONSUMES the reservation on a
-             * successful PUTLLC, it does not report it lost. Already under the
-             * lock-line lock, which is what spu_coh_notify_write expects. */
             ctx->resv_valid = 0;
-            { static int s_w = -1;
-              if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-              if (s_w) { static unsigned long long n;
-                  if ((++n % 100000) == 1)
-                      /* ...and the first four words of the line being written.
-                       * A succeeding PUTLLC that repeats millions of times is a
-                       * livelock, and the only useful question is what the SPU
-                       * keeps seeing there -- the count alone cannot answer it. */
-                      { uint32_t w[8] = {0,0,0,0,0,0,0,0};
+            if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+                static int s_w = -1;
+                if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+                if (s_w) { static unsigned long long n;
+                    if ((++n % 100000) == 1) {
+                        uint32_t w[8] = {0,0,0,0,0,0,0,0};
                         for (int _i = 0; _i < 8; _i++) {
                             uint32_t t = 0;
                             memcpy(&t, (const unsigned char*)ctx->ls + ((lsa + _i*4) & SPU_LS_MASK), 4);
@@ -884,59 +934,57 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                         fprintf(stderr, "[putllc-ok] %llu: img=%d ctx=%p ea=0x%08X"
                                         " line=%08X %08X %08X %08X %08X %08X %08X %08X\n",
                                 n, ctx->image_id, (void*)ctx, ea,
-                                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); } } }
+                                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); } }
+            }
             spu_coh_notify_write(ea);
             ctx->atomic_stat = 0;                      /* PUTLLC_SUCCESS */
         } else {
             ctx->atomic_stat = 1;                      /* PUTLLC_FAILURE -> retry */
-            /* SPU_PUTLLC_WHY=1: which of the three conditions failed.
-             * A PUTLLC retry loop that never succeeds is a livelock, and
-             * "failed" alone cannot distinguish a lost reservation from a line
-             * another agent is rewriting -- opposite causes, opposite fixes. */
-            { static int s_w = -1;
-              if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-              if (s_w) {
-                  static unsigned long long n_noresv, n_ea, n_line;
-                  if (!ctx->resv_valid)            n_noresv++;
-                  else if (ctx->resv_ea != ea)     n_ea++;
-                  else                             n_line++;
-                  static unsigned long long total;
-                  if ((++total % 500000) == 0) {
-                      fprintf(stderr, "[putllc-why] %llu fails: no-reservation=%llu"
-                                      " ea-mismatch=%llu line-changed=%llu"
-                                      " (last ea=0x%08X img=%d resv_ea=0x%08X"
-                                      " getllar=%llu)\n",
-                              total, n_noresv, n_ea, n_line, ea, ctx->image_id,
-                              ctx->resv_ea, (unsigned long long)ctx->dbg_getllar);
-                      fflush(stderr);
-                  }
-              } }
+            if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+                static int s_w = -1;
+                if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+                if (s_w) {
+                    static unsigned long long n_noresv, n_ea, n_line;
+                    if (!ctx->resv_valid)            n_noresv++;
+                    else if (ctx->resv_ea != ea)     n_ea++;
+                    else                             n_line++;
+                    static unsigned long long total;
+                    if ((++total % 500000) == 0) {
+                        fprintf(stderr, "[putllc-why] %llu fails: no-reservation=%llu"
+                                        " ea-mismatch=%llu line-changed=%llu"
+                                        " (last ea=0x%08X img=%d resv_ea=0x%08X"
+                                        " getllar=%llu)\n",
+                                total, n_noresv, n_ea, n_line, ea, ctx->image_id,
+                                ctx->resv_ea, (unsigned long long)ctx->dbg_getllar);
+                        fflush(stderr);
+                    }
+                }
+            }
         }
-        { extern uint32_t g_barrier_sync_watch;
-          uint32_t b = g_barrier_sync_watch;
-          if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
-              static int _n = 0;
-              if (PS3_LOG_FIRST(_n, 96) && ctx->atomic_stat == 0) {
-                  uint32_t sn = ((uint32_t)ctx->ls[0x1C8]<<24)|((uint32_t)ctx->ls[0x1C9]<<16)|
-                                ((uint32_t)ctx->ls[0x1CA]<<8)|ctx->ls[0x1CB];
-                  extern uint8_t* vm_base;
-                  const uint8_t* r = vm_base + b + 0x70;   /* row 3 (sync+0x40+16*3) */
-                  fprintf(stderr, "[sync-atomic] PUTLLC-OK spuNum=%u ea=+0x%X lanes@row3={%u %u %u %u %u %u %u}\n",
-                          sn, ea - b,
-                          (r[2]<<8)|r[3],(r[4]<<8)|r[5],(r[6]<<8)|r[7],(r[8]<<8)|r[9],
-                          (r[10]<<8)|r[11],(r[12]<<8)|r[13],(r[14]<<8)|r[15]);
-              }
-          } }
-        /* SPU_ATOM_EA: the [atom-ea] line above prints every ATTEMPT, before
-         * the compare. Say which of them committed, or a retried failure reads
-         * as a lost update. */
-        { static int s_v = -1; static uint32_t s_vl;
-          if (s_v < 0) { const char* e = getenv("SPU_ATOM_EA");
-                         s_vl = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_v = s_vl ? 1 : 0; }
-          if (s_v && (ea & ~127u) == s_vl)
-              fprintf(stderr, "[atom-ea] PUTLLC %s lr=0x%05X ea=0x%08X\n",
-                      ctx->atomic_stat ? "FAIL" : "OK",
-                      ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea); }
+        if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+            extern uint32_t g_barrier_sync_watch;
+            uint32_t b = g_barrier_sync_watch;
+            if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
+                static int _n = 0;
+                if (PS3_LOG_FIRST(_n, 96) && ctx->atomic_stat == 0) {
+                    uint32_t sn = ((uint32_t)ctx->ls[0x1C8]<<24)|((uint32_t)ctx->ls[0x1C9]<<16)|
+                                  ((uint32_t)ctx->ls[0x1CA]<<8)|ctx->ls[0x1CB];
+                    extern uint8_t* vm_base;
+                    const uint8_t* r = vm_base + b + 0x70;
+                    fprintf(stderr, "[sync-atomic] PUTLLC-OK spuNum=%u ea=+0x%X lanes@row3={%u %u %u %u %u %u %u}\n",
+                            sn, ea - b,
+                            (r[2]<<8)|r[3],(r[4]<<8)|r[5],(r[6]<<8)|r[7],(r[8]<<8)|r[9],
+                            (r[10]<<8)|r[11],(r[12]<<8)|r[13],(r[14]<<8)|r[15]);
+                }
+            }
+            static int s_v = -1; static uint32_t s_vl;
+            if (s_v < 0) { const char* e = getenv("SPU_ATOM_EA");
+                           s_vl = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_v = s_vl ? 1 : 0; }
+            if (s_v && (ea & ~127u) == s_vl)
+                fprintf(stderr, "[atom-ea] PUTLLC %s lr=0x%05X ea=0x%08X\n",
+                        ctx->atomic_stat ? "FAIL" : "OK",
+                        ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea);
+        }
         ctx->resv_valid = 0;                           /* reservation consumed */
         spu_coh_live_end(ctx);
         spu_lockline_unlock();
@@ -949,8 +997,10 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
     case MFC_PUTLLUC_CMD:
     case MFC_PUTQLLUC_CMD:
         spu_lockline_lock();
-        { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
-          spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
+        if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+            extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+            spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC");
+        }
         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
         /* Unconditional, so it invalidates EVERY reservation on the line --
          * this SPU's included, which is why the notify runs before the
@@ -1179,6 +1229,13 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    /* Dekker fast path: producer already published the event/mailbox/signal
+     * before calling spu_ch_wake. If this SPU is not parked in spu_ch_wait
+     * (ch_waiters == 0 after a seq_cst fence), skip ch_wait_lock and the CV
+     * broadcast completely -- critical because spu_coh_notify_write calls us
+     * while holding the global spu_lockline_lock(). */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&ctx->ch_waiters, __ATOMIC_RELAXED)) return;
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and
      * goes to sleep under ch_wait_lock, but a producer makes the predicate true
      * outside it. A wake issued between the waiter's test and its sleep found
@@ -1235,9 +1292,12 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
                 spu_honour_stop_request(ctx);
             }
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+            __atomic_store_n(&ctx->ch_waiters, 1, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (!spu_ch_ready(ctx, channel))
                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
                                           (SRWLOCK*)&ctx->ch_wait_lock, 10, 0);
+            __atomic_store_n(&ctx->ch_waiters, 0, __ATOMIC_RELAXED);
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             unsigned long long waited = GetTickCount64() - start;
             if (waited >= next_hb) {
@@ -1645,6 +1705,13 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     else
         s_hash_next[s_hash_tail[h] - 1] = i + 1;
     s_hash_tail[h] = i + 1;
+    {
+        extern uint64_t g_spu_lifted_pages[4];
+        extern uint32_t g_spu_lifted_pages_active;
+        const uint32_t pg = (addr & SPU_LS_MASK) >> 10;
+        __atomic_fetch_or(&g_spu_lifted_pages[pg >> 6], 1ull << (pg & 63u), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_spu_lifted_pages_active, 1u, __ATOMIC_RELEASE);
+    }
     /* Published after the entry is linked: the dispatch cache keys its entries
      * by this count, so a lookup that sees the new count also finds the entry. */
     __atomic_store_n(&s_registry_count, i + 1, __ATOMIC_RELEASE);
@@ -1821,6 +1888,7 @@ typedef struct {
     int32_t reloc_delta;
 } spu_dcache_ent;
 #define SPU_DCACHE_ENTRIES 512u
+#define SPU_DCACHE_MISS    ((spu_lifted_fn)(uintptr_t)1)
 static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
 static uint32_t s_dcache_next_id;
 static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
@@ -1863,21 +1931,22 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     if (e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
         e->residency == c->dcache_residency && e->image == c->image_id &&
         e->ovl == c->resident_ovl && e->task == c->resident_task) {
-        if (e->reloc) c->reloc_delta = e->reloc_delta;
+        const spu_lifted_fn hit = (e->fn == SPU_DCACHE_MISS) ? NULL : e->fn;
+        if (hit && e->reloc) c->reloc_delta = e->reloc_delta;
         if (mode == 2) {
             __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
             const spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa, NULL);
-            if (full != e->fn) {
+            if (full != hit) {
                 if (__atomic_fetch_add(&s_dcache_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
                     fprintf(stderr, "[spu-dcache] shadow mismatch img=%d ovl=%d task=%d lsa=0x%05X "
                             "cached=%p full=%p\n", c->image_id, c->resident_ovl, c->resident_task,
-                            lsa, (void*)e->fn, (void*)full);
+                            lsa, (void*)hit, (void*)full);
                 e->fn = NULL;
                 return full;
             }
             spu_dcache_shadow_stats();
         }
-        return e->fn;
+        return hit;
     }
     if (mode == 2) {   /* shared counters only in shadow mode: they would bounce between SPU threads */
         __atomic_fetch_add(&s_dcache_misses, 1, __ATOMIC_RELAXED);
@@ -1885,14 +1954,14 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     }
     int reloc = 0;
     const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
-    if (fn) {
-        /* The resolver may have verified a pending slot; the entry records the
-         * residency it resolved against, read after it. */
-        e->fn = fn; e->id = id; e->lsa = lsa; e->rgen = rgen;
-        e->residency = c->dcache_residency; e->image = c->image_id;
-        e->ovl = c->resident_ovl; e->task = c->resident_task;
-        e->reloc = reloc; e->reloc_delta = c->reloc_delta;
-    }
+    /* Cache both hits and misses (keyed on rgen + dcache_residency + image/ovl/task),
+     * so unlifted interpreter loops (e.g. FMOD PIC DSP plugins) do not walk the
+     * full registry and rwlock on every single interpreted instruction. */
+    e->fn = fn ? fn : SPU_DCACHE_MISS;
+    e->id = id; e->lsa = lsa; e->rgen = rgen;
+    e->residency = c->dcache_residency; e->image = c->image_id;
+    e->ovl = c->resident_ovl; e->task = c->resident_task;
+    e->reloc = reloc; e->reloc_delta = c->reloc_delta;
     return fn;
 }
 
@@ -1908,7 +1977,7 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
  * the same job code buffer at LS 0x4000, dispatched by content signature). */
 #define SPU_OVL_SRC_MAX 128
 static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
-static int s_ovl_src_count = 0;
+#define s_ovl_src_count g_spu_ovl_src_count
 /* Monotonic: published before any signature entry becomes visible through
  * s_ovl_src_count. A reader that acquired that count cannot miss the flag.
  * This lets EA-only registries reject unrelated GETs of every size. */
@@ -2923,6 +2992,26 @@ void spu_indirect_branch(spu_context* ctx)
     }
 
     if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE) {
+        /* SPU_INTERP_UNLIFTED=1: if real code is present at the target, run it
+         * through the interpreter instead of ending the job. No lift can exist
+         * for a module the title loads at runtime -- You Don't Know Jack's FMOD
+         * mixer relocates a DSP plugin into local store and calls it -- and the
+         * interpreter rejoins the compiled path as soon as it reaches a lifted
+         * address, which is what the plugin's return does. Opt-in so titles
+         * that reach here on a genuinely bad pc keep the loud stop. */
+        { uint32_t p = ctx->pc & SPU_LS_MASK;
+          uint32_t w0 = ((uint32_t)ctx->ls[p] << 24) | ((uint32_t)ctx->ls[p+1] << 16) |
+                        ((uint32_t)ctx->ls[p+2] << 8) | ctx->ls[p+3];
+          static int s_iu = -1;
+          if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = e ? 1 : 0; }
+          if (s_iu && w0) {
+              static int _n = 0;
+              if (PS3_LOG_FIRST(_n, 8))
+                  fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
+                          "(runtime-loaded code)\n", ctx->image_id, p);
+              spu_interp_run(ctx, p);
+              return;
+          } }
         static uint32_t seen[16]; static int n_seen = 0;
         int known = 0;
         for (int i = 0; i < n_seen; i++) if (seen[i] == ctx->pc) { known = 1; break; }
@@ -2952,26 +3041,6 @@ void spu_indirect_branch(spu_context* ctx)
               } }
             fflush(stderr);
         }
-        /* SPU_INTERP_UNLIFTED=1: if real code is present at the target, run it
-         * through the interpreter instead of ending the job. No lift can exist
-         * for a module the title loads at runtime -- You Don't Know Jack's FMOD
-         * mixer relocates a DSP plugin into local store and calls it -- and the
-         * interpreter rejoins the compiled path as soon as it reaches a lifted
-         * address, which is what the plugin's return does. Opt-in so titles
-         * that reach here on a genuinely bad pc keep the loud stop. */
-        { uint32_t p = ctx->pc & SPU_LS_MASK;
-          uint32_t w0 = ((uint32_t)ctx->ls[p] << 24) | ((uint32_t)ctx->ls[p+1] << 16) |
-                        ((uint32_t)ctx->ls[p+2] << 8) | ctx->ls[p+3];
-          static int s_iu = -1;
-          if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = e ? 1 : 0; }
-          if (s_iu && w0) {
-              static int _n = 0;
-              if (PS3_LOG_FIRST(_n, 8))
-                  fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
-                          "(runtime-loaded code)\n", ctx->image_id, p);
-              spu_interp_run(ctx, p);
-              return;
-          } }
         spu_halt(ctx);
         return;
     }

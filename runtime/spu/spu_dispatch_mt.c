@@ -21,6 +21,23 @@ typedef void (*spu_dispatch_fn)(spu_context*);
 spu_dispatch_fn spu_lookup(uint32_t addr, int image_id);  /* spu_channels.c (exported) */
 void spu_indirect_branch(spu_context* ctx);               /* full resolver in the lib */
 
+/* Per-thread direct-mapped lookup cache so SPU_RET / bi / bisl avoid walking
+ * the 52-image hash chain across TUs on every indirect branch. */
+#define SPU_MT_MEMO_SIZE 512u
+typedef struct { uint32_t addr; int image; spu_dispatch_fn fn; } spu_mt_memo_t;
+static _Thread_local spu_mt_memo_t t_mt_memo[SPU_MT_MEMO_SIZE];
+
+static inline spu_dispatch_fn spu_mt_lookup(uint32_t addr, int image_id)
+{
+    spu_mt_memo_t* m = &t_mt_memo[((addr >> 2) ^ ((uint32_t)image_id * 0x9E3779B1u)) &
+                                  (SPU_MT_MEMO_SIZE - 1u)];
+    if (__builtin_expect(m->fn && m->addr == addr && m->image == image_id, 1))
+        return m->fn;
+    spu_dispatch_fn fn = spu_lookup(addr, image_id);
+    if (fn) { m->addr = addr; m->image = image_id; m->fn = fn; }
+    return fn;
+}
+
 void spu_indirect_branch_mt(spu_context* ctx)
 {
     uint32_t pc = ctx->pc & SPU_LS_MASK;
@@ -58,8 +75,8 @@ void spu_indirect_branch_mt(spu_context* ctx)
         /* Resident overlay first (mirrors the full resolver): streamed plugin
          * code owns its LS range; base-image entries at the same address are
          * stale bytes and must lose. */
-        spu_dispatch_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-        if (!fn) fn = spu_lookup(pc, ctx->image_id);
+        spu_dispatch_fn fn = ctx->resident_ovl ? spu_mt_lookup(pc, ctx->resident_ovl) : 0;
+        if (!fn) fn = spu_mt_lookup(pc, ctx->image_id);
         if (fn) {
             ctx->pc = pc;
             __attribute__((musttail)) return fn(ctx);

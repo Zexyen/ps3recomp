@@ -1070,7 +1070,9 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
      * (spu_taskset_line_committed). */
     extern void spu_taskset_register(uint32_t ea);
     spu_taskset_register(taskset_ea);
-    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+          printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea); }
     return CELL_OK;
 }
 
@@ -1157,7 +1159,9 @@ s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
-    printf("[cellSpurs] DestroyTaskset()\n");
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+          printf("[cellSpurs] DestroyTaskset()\n"); }
     return CELL_OK;
 }
 
@@ -1167,7 +1171,9 @@ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
-    printf("[cellSpurs] ShutdownTaskset()\n");
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+          printf("[cellSpurs] ShutdownTaskset()\n"); }
     return CELL_OK;
 }
 
@@ -1177,7 +1183,9 @@ s32 cellSpursJoinTaskset(CellSpursTaskset* taskset)
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
-    printf("[cellSpurs] JoinTaskset()\n");
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+          printf("[cellSpurs] JoinTaskset()\n"); }
     /* In a full implementation, wait for all tasks to complete */
     return CELL_OK;
 }
@@ -1374,8 +1382,9 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
                 if (sz)
                     /* Async: SPURS tasks are persistent workers — running them
                      * inline would block this PPU thread forever (deadlock). */
-                    spu_workload_dispatch_async(host_elf, (uint32_t)sz,
-                                                (uint32_t)(uintptr_t)context);
+                    spu_workload_dispatch_async_for_task(
+                        host_elf, (uint32_t)sz, (uint32_t)(uintptr_t)context,
+                        taskset_ea, i);
             }
             return CELL_OK;
         }
@@ -1430,8 +1439,10 @@ s32 _cellSpursTaskAttributeInitialize(CellSpursTaskAttribute* attr, u32 revision
       if (s_r8) {
           attr->argument_ea  = (u32)sizeContext;   /* r8 */
           attr->lsPattern_ea = 0;                  /* r9 was a leftover */
-          printf("[cellSpurs] TaskAttr R8-form: argument_ea=0x%08X (was 0x%08X)\n",
-                 attr->argument_ea, (u32)(uintptr_t)argument);
+          { static int _n = 0;
+            if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+                printf("[cellSpurs] TaskAttr R8-form: argument_ea=0x%08X (was 0x%08X)\n",
+                       attr->argument_ea, (u32)(uintptr_t)argument); }
       } }
     /* SPURS_TASKATTR_DESC: a THIRD caller shape, found in Saints Row 2. Its
      * taskset builder (func_009F56E0) does not pass eaContext/sizeContext/
@@ -1490,9 +1501,11 @@ s32 _cellSpursTaskAttributeInitialize(CellSpursTaskAttribute* attr, u32 revision
                  s_desc ? "" : " (auto)", d, (u32)attr->eaContext, attr->sizeContext,
                  attr->lsPattern_ea, attr->argument_ea);
       } }
-    printf("[cellSpurs] _TaskAttributeInitialize(eaElf=0x%08X ctx=0x%08X szctx=%u lsp=0x%08X arg=0x%08X)\n",
-           (u32)eaElf, (u32)attr->eaContext, attr->sizeContext,
-           attr->lsPattern_ea, attr->argument_ea);
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+          printf("[cellSpurs] _TaskAttributeInitialize(eaElf=0x%08X ctx=0x%08X szctx=%u lsp=0x%08X arg=0x%08X)\n",
+                 (u32)eaElf, (u32)attr->eaContext, attr->sizeContext,
+                 attr->lsPattern_ea, attr->argument_ea); }
     return CELL_OK;
 }
 
@@ -1590,7 +1603,9 @@ s32 _cellSpursTasksetAttributeInitialize(CellSpursTasksetAttribute* attr,
     attr->revision = revision ? revision : 1;
     attr->args = argTaskset;
     attr->tasksetSize = CSTS_STRUCT_END;
-    printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 8) || ps3_log_verbose())
+          printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision); }
     return CELL_OK;
 }
 

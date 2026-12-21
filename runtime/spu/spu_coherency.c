@@ -106,8 +106,15 @@ static inline void spu_lockline_relax(void)
 void spu_lockline_lock(void)
 {
     if (!pthread_mutex_trylock(&g_lockline)) return;
+    /* Short spin before reading the clock: typical lock-line hold is a single
+     * 128-byte compare/copy (~40 ns), so almost every collision resolves
+     * without paying a clock_gettime() call or futex wait. */
+    for (unsigned backoff = 8; backoff <= 64u; backoff *= 2u) {
+        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+        if (!pthread_mutex_trylock(&g_lockline)) return;
+    }
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
-    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+    for (unsigned backoff = 128;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
         for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
         if (!pthread_mutex_trylock(&g_lockline)) return;
         if (spu_lockline_now_ns() >= give_up) break;
@@ -316,6 +323,8 @@ static void spu_coh_wake_watches(uint32_t line)
 void spu_coh_unregister(spu_context* ctx)
 {
     if (!ctx) return;
+    if (!__atomic_load_n(&ctx->coh_listed, __ATOMIC_ACQUIRE) && !ctx->coh_live_counted)
+        return;
     /* Under the lock-line lock, which every walker of s_coh_ctxs holds: a
      * notifier that loaded this pointer just before removal would
      * otherwise go on dereferencing it after the job returned and its stack
@@ -330,6 +339,13 @@ void spu_coh_unregister(spu_context* ctx)
     __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
     spu_coh_live_end(ctx);
     spu_lockline_unlock();
+}
+
+void spu_coh_clear_reservation(spu_context* ctx)
+{
+    if (!ctx) return;
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    spu_coh_live_end(ctx);
 }
 
 /* Drop every registered context that lies in [lo, hi) -- a host thread's

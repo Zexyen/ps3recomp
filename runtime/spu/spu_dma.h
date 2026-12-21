@@ -18,6 +18,7 @@
 #include "spu_context.h"
 #include "../../include/ps3emu/log_first.h"
 #include "spu_coherency.h"
+#include "spu_coh_bitmap.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -205,15 +206,33 @@ static void spu_put_watch_hit(const spu_context* spu, uint32_t lsa, uint64_t ea,
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
  */
+static inline int mfc_diag_any(void)
+{
+    static int s_any = -1;
+    if (__builtin_expect(s_any < 0, 0)) {
+        s_any = (getenv("PS3RECOMP_SPU_PUT_WATCH") || getenv("SPU_DMA_WATCH") ||
+                 getenv("SPU_DMA_RANGE") || getenv("SPU_DMACHK") ||
+                 getenv("SPU_GETHIST") || getenv("SPU_PUTHIST") ||
+                 getenv("SPU_MFC_TRACE") || getenv("SPU_DSP_IMAGE_EA") ||
+                 getenv("LBP_SKIP_NULL_DMA") || getenv("SPU_OVL_DIAG") ||
+                 getenv("SPU_STACKEA_WATCH") || getenv("SPU_SMC_WATCH") ||
+                 getenv("SPU_LS_WATCH") || getenv("SPU_LOCKGUARD") ||
+                 getenv("SPU_POISON_DMA_WATCH")) ? 1 : 0;
+    }
+    return s_any;
+}
+
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
+    if (__builtin_expect(mfc_diag_any(), 0)) {
     { static uint32_t s_pw = 1u;   /* 1: not read yet, 0: off, else the watched word */
       if (s_pw == 1u) { const char* e = getenv("PS3RECOMP_SPU_PUT_WATCH");
                         s_pw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }
       if (s_pw && (mfc_is_put(cmd) || (cmd & 0xFFFFu) == MFC_SDCRZ_CMD) &&
           !(ea >> 32) && (uint32_t)ea <= s_pw && s_pw - (uint32_t)ea < size)
           spu_put_watch_hit(spu, lsa, ea, size, cmd, s_pw); }
+    }
     /* Upper16 command-channel bits carry replacement/transfer class IDs. */
     if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
         /* CBEA 1.02 section 7.7.3: SDCRZ writes zeros in EA space, without an
@@ -247,6 +266,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         spu_lockline_unlock();
         return 0;
     }
+    if (__builtin_expect(mfc_diag_any(), 0)) {
     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
      * this guest address. A DMA landing in the loaded ELF image is always a
      * bug, and it is invisible to the sampling traces -- YDKJ had an SPU job
@@ -284,6 +304,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 fprintf(stderr, "[dma-range] %.0f B/s put, %.0f B/s get\n",
                         s_put * 1000.0 / (now - s_t0), s_get * 1000.0 / (now - s_t0));
                 s_put = s_get = 0; s_t0 = now; } } } }
+    }
     /* Malformed transfers are REJECTED, as the hardware MFC does. The rules
      * are the ones the SDK's own dma.h asserts: a non-zero size, at most
      * 16 KB, a multiple of 16 once >= 16 bytes, and LSA/EA sharing 16-byte
@@ -319,6 +340,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                           lsa, (uint32_t)ea, size);
               return 0;
           } } }
+    if (__builtin_expect(mfc_diag_any(), 0)) {
     /* SPU_DMACHK=1: report transfers that break the MFC rules the guest's own
      * dma.h asserts on -- size 0 or > 16 KB, size not a multiple of 16 for
      * transfers of 16+ bytes, or LSA/EA not sharing 16-byte alignment. */
@@ -444,6 +466,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                       spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK,
                       (uint32_t)ea, size, lsa);
       } }
+    }
     /* Validate size */
     if (size == 0 || size > MFC_MAX_DMA_SIZE)
         return -1;
@@ -599,114 +622,98 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
      * That guest address is what a write-watch needs to find its producer. */
     static uint32_t s_desc_ea = 0;
     if (mfc_is_get(cmd) && size == 368) s_desc_ea = (uint32_t)ea;
-    if (mfc_is_get(cmd) && !(uint32_t)ea && size) {
-        static int s_di = -1;
-        if (s_di < 0) s_di = getenv("SPU_DSP_IMAGE_EA") ? 1 : 0;
-        extern uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
-        if (s_di && g_spu_image_src_ea) {
-            static int _n = 0;
-            if (PS3_LOG_FIRST(_n, 8))
-                fprintf(stderr, "[dsp-image] img%d GET ea=0 size=%u dest=0x%05X -> 0x%08X "
-                        "(last imported SPU image: ls_start=0x%X span=%u) descriptor@0x%08X\n",
-                        spu->image_id, size, lsa, g_spu_image_src_ea,
-                        g_spu_image_ls_start, g_spu_image_span, s_desc_ea);
-            ea = g_spu_image_src_ea;
-            ea_ptr = vm_base + (uint32_t)ea;   /* the copy reads ea_ptr, not ea */
-        }
-    }
-    /* DIAGNOSTIC (LBP_SKIP_NULL_DMA): a GET from a null/near-null EA reads guest
-     * memory at ~0 (the ELF header / low mem) = garbage. The FMOD SPU mixer's DSP
-     * buffer pointers are 0 in our run; if the real task would SKIP a null DSP
-     * input (output silence), zeroing the LS target instead of reading garbage
-     * lets us test whether the task then PROGRESSES (reaches a PUT / signals the
-     * event flag) vs still loops. If it progresses, the null buffers are tolerable
-     * and our lift is DMAing where HW skips; if not, the buffers must be real. */
-    if (mfc_is_get(cmd) && (uint32_t)ea < 0x10000u) {
-        static int s_skip = -1; if (s_skip < 0) s_skip = getenv("LBP_SKIP_NULL_DMA") ? 1 : 0;
-        if (s_skip) {
-            static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
-                fprintf(stderr, "[nulldma] img%u GET ea=0x%08X size=%u -> ZEROED (skipped)\n",
-                        spu->image_id, (uint32_t)ea, size);
-            memset(ls_ptr, 0, size);
-            return 0;
-        }
-    }
     if (mfc_is_get(cmd)) {
-        /* LBP overlay-load diagnosis: a GET of the FMOD overlay descriptor
-         * (32B from ~0x94Fxxx) then a large GET from a NULL source = the
-         * overlay never loads. Dump the descriptor content to see where the
-         * real source EA was dropped. */
-        { static int s_ovl = -1; if (s_ovl < 0) s_ovl = getenv("SPU_OVL_DIAG") ? 1 : 0;
-          if (s_ovl) {
-              /* overlay-load map: image-6 GET of a code-sized chunk into the
-               * high LS overlay region, with its (now-correct) plugin source.
-               * plugin EA = source - 0x100 (ELF header offset). */
-              if (spu->image_id == 6 && size > 256 &&
-                  lsa >= 0x20000 && lsa < 0x3A000 && (uint32_t)ea >= 0x800000) {
-                  static int _n=0; if(PS3_LOG_FIRST(_n, 40))
-                      fprintf(stderr, "[ovl-load] plugin~0x%08X -> LS 0x%05X size=%u pc=0x%05X%s",
-                              (uint32_t)ea - 0x100, lsa, size, (uint32_t)spu->pc, "\n");
-              }
-              if (size == 32 && (uint32_t)ea >= 0x94F000 && (uint32_t)ea < 0x950000) {
-                  static int _n=0; if(PS3_LOG_FIRST(_n, 12)) {
-                      const uint8_t* d = ea_ptr;
-                      fprintf(stderr, "[ovl-desc] ea=0x%08X:", (uint32_t)ea);
-                      for (int i=0;i<32;i+=4) fprintf(stderr," %02X%02X%02X%02X",d[i],d[i+1],d[i+2],d[i+3]);
-                      fprintf(stderr, "%s", "\n"); }
-              }
-              if ((uint32_t)ea < 0x1000 && size > 256) {
-                  static int _n=0; if(PS3_LOG_FIRST(_n, 12))
-                      fprintf(stderr, "[ovl-NULL] GET lsa=0x%05X ea=0x%08X size=%u pc=0x%05X img=%d%s",
-                              lsa, (uint32_t)ea, size, (uint32_t)spu->pc, spu->image_id, "\n");
-              }
-          } }
+        if (__builtin_expect(mfc_diag_any(), 0)) {
+            if (!(uint32_t)ea && size) {
+                static int s_di = -1;
+                if (s_di < 0) s_di = getenv("SPU_DSP_IMAGE_EA") ? 1 : 0;
+                extern uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
+                if (s_di && g_spu_image_src_ea) {
+                    static int _n = 0;
+                    if (PS3_LOG_FIRST(_n, 8))
+                        fprintf(stderr, "[dsp-image] img%d GET ea=0 size=%u dest=0x%05X -> 0x%08X "
+                                "(last imported SPU image: ls_start=0x%X span=%u) descriptor@0x%08X\n",
+                                spu->image_id, size, lsa, g_spu_image_src_ea,
+                                g_spu_image_ls_start, g_spu_image_span, s_desc_ea);
+                    ea = g_spu_image_src_ea;
+                    ea_ptr = vm_base + (uint32_t)ea;
+                }
+            }
+            if ((uint32_t)ea < 0x10000u) {
+                static int s_skip = -1; if (s_skip < 0) s_skip = getenv("LBP_SKIP_NULL_DMA") ? 1 : 0;
+                if (s_skip) {
+                    static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
+                        fprintf(stderr, "[nulldma] img%u GET ea=0x%08X size=%u -> ZEROED (skipped)\n",
+                                spu->image_id, (uint32_t)ea, size);
+                    memset(ls_ptr, 0, size);
+                    return 0;
+                }
+            }
+            { static int s_ovl = -1; if (s_ovl < 0) s_ovl = getenv("SPU_OVL_DIAG") ? 1 : 0;
+              if (s_ovl) {
+                  if (spu->image_id == 6 && size > 256 &&
+                      lsa >= 0x20000 && lsa < 0x3A000 && (uint32_t)ea >= 0x800000) {
+                      static int _n=0; if(PS3_LOG_FIRST(_n, 40))
+                          fprintf(stderr, "[ovl-load] plugin~0x%08X -> LS 0x%05X size=%u pc=0x%05X%s",
+                                  (uint32_t)ea - 0x100, lsa, size, (uint32_t)spu->pc, "\n");
+                  }
+                  if (size == 32 && (uint32_t)ea >= 0x94F000 && (uint32_t)ea < 0x950000) {
+                      static int _n=0; if(PS3_LOG_FIRST(_n, 12)) {
+                          const uint8_t* d = ea_ptr;
+                          fprintf(stderr, "[ovl-desc] ea=0x%08X:", (uint32_t)ea);
+                          for (int i=0;i<32;i+=4) fprintf(stderr," %02X%02X%02X%02X",d[i],d[i+1],d[i+2],d[i+3]);
+                          fprintf(stderr, "%s", "\n"); }
+                  }
+                  if ((uint32_t)ea < 0x1000 && size > 256) {
+                      static int _n=0; if(PS3_LOG_FIRST(_n, 12))
+                          fprintf(stderr, "[ovl-NULL] GET lsa=0x%05X ea=0x%08X size=%u pc=0x%05X img=%d%s",
+                                  lsa, (uint32_t)ea, size, (uint32_t)spu->pc, spu->image_id, "\n");
+                  }
+              } }
+        }
         /* GET: main memory -> local store */
         memcpy(ls_ptr, ea_ptr, size);
-        /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
-         * dword = the completion-word EA arriving in a job buffer. */
-        { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
-          if (s_se && size >= 4) { static int _n = 0;
-            for (uint32_t o = 0; o + 4 <= size && _n < 60; o += 4) {
-                uint32_t w = (ls_ptr[o]<<24)|(ls_ptr[o+1]<<16)|(ls_ptr[o+2]<<8)|ls_ptr[o+3];
-                if ((w & 0xFFFF0000u) == 0xD00C0000u ||
-                    (w & 0xFFFF0000u) == 0x470A0000u) { _n++;   /* completion-pool EA in payload */
-                    fprintf(stderr, "[stackea] GET-payload has EA 0x%08X at LS 0x%05X"
-                            " (from ea=0x%08X size=%u img=%d)\n", w, lsa + o,
-                            (uint32_t)ea, size, spu->image_id);
-                    fflush(stderr); } } } }
-        /* SPU_SMC_WATCH: a DMA GET that lands inside the image's own code
-         * segment is a code overlay = self-modification. */
-        { static int s = -2; static uint32_t lo, hi, img;
-          if (s == -2) { const char* e = getenv("SPU_SMC_WATCH");
-            s = e ? atoi(e) : -1; img = (uint32_t)s;
-            const char* l = getenv("SPU_SMC_LO"); lo = l ? (uint32_t)strtoul(l,0,0) : 0xA00;
-            const char* h = getenv("SPU_SMC_HI"); hi = h ? (uint32_t)strtoul(h,0,0) : 0x3700; }
-          if (s >= 0 && (uint32_t)spu->image_id == img &&
-              lsa < hi && lsa + size > lo) {
-              static int _n = 0;
-              if (PS3_LOG_FIRST(_n, 32))
-                  fprintf(stderr, "[spu-SMC] img=%d DMA-GET into CODE @0x%05X size=%u ea=0x%08X pc=0x%05X\n",
-                          spu->image_id, lsa, size, (uint32_t)ea, (uint32_t)spu->pc & SPU_LS_MASK);
-          } }
-        /* Swappable-overlay tracking: a GET from a registered overlay source
-         * (by EA or by content signature) marks that overlay's lifted
-         * functions resident for this context. */
-        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
-          spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
-        /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
-         * delivers commands into the SPU's queue (bypasses spu_ls_write128). */
-        { int _n; unsigned* _w = spu_ls_watch_list(&_n);
-          for (int _i = 0; _i < _n; _i++) {
-              if (_w[_i] >= lsa && _w[_i] < lsa + size) {
-                  const uint8_t* q = &spu->ls[_w[_i] & (SPU_LS_MASK & ~0xFu)];
-                  fprintf(stderr, "[spu-watch DMA-GET 0x%05X <- ea=0x%08X sz=%u img=%d] "
-                          "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
-                          _w[_i], (uint32_t)ea, size, spu->image_id,
-                          q[0],q[1],q[2],q[3], q[4],q[5],q[6],q[7],
-                          q[8],q[9],q[10],q[11], q[12],q[13],q[14],q[15]);
-                  fflush(stderr);
-              }
-          } }
+        /* Swappable-overlay tracking: skip external call when no overlays are registered. */
+        if (__builtin_expect(__atomic_load_n(&g_spu_ovl_src_count, __ATOMIC_RELAXED) > 0, 0)) {
+            extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+            spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
+        }
+        if (__builtin_expect(mfc_diag_any(), 0)) {
+            { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
+              if (s_se && size >= 4) { static int _n = 0;
+                for (uint32_t o = 0; o + 4 <= size && _n < 60; o += 4) {
+                    uint32_t w = (ls_ptr[o]<<24)|(ls_ptr[o+1]<<16)|(ls_ptr[o+2]<<8)|ls_ptr[o+3];
+                    if ((w & 0xFFFF0000u) == 0xD00C0000u ||
+                        (w & 0xFFFF0000u) == 0x470A0000u) { _n++;
+                        fprintf(stderr, "[stackea] GET-payload has EA 0x%08X at LS 0x%05X"
+                                " (from ea=0x%08X size=%u img=%d)\n", w, lsa + o,
+                                (uint32_t)ea, size, spu->image_id);
+                        fflush(stderr); } } } }
+            { static int s = -2; static uint32_t lo, hi, img;
+              if (s == -2) { const char* e = getenv("SPU_SMC_WATCH");
+                s = e ? atoi(e) : -1; img = (uint32_t)s;
+                const char* l = getenv("SPU_SMC_LO"); lo = l ? (uint32_t)strtoul(l,0,0) : 0xA00;
+                const char* h = getenv("SPU_SMC_HI"); hi = h ? (uint32_t)strtoul(h,0,0) : 0x3700; }
+              if (s >= 0 && (uint32_t)spu->image_id == img &&
+                  lsa < hi && lsa + size > lo) {
+                  static int _n = 0;
+                  if (PS3_LOG_FIRST(_n, 32))
+                      fprintf(stderr, "[spu-SMC] img=%d DMA-GET into CODE @0x%05X size=%u ea=0x%08X pc=0x%05X\n",
+                              spu->image_id, lsa, size, (uint32_t)ea, (uint32_t)spu->pc & SPU_LS_MASK);
+              } }
+            { int _n; unsigned* _w = spu_ls_watch_list(&_n);
+              for (int _i = 0; _i < _n; _i++) {
+                  if (_w[_i] >= lsa && _w[_i] < lsa + size) {
+                      const uint8_t* q = &spu->ls[_w[_i] & (SPU_LS_MASK & ~0xFu)];
+                      fprintf(stderr, "[spu-watch DMA-GET 0x%05X <- ea=0x%08X sz=%u img=%d] "
+                              "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+                              _w[_i], (uint32_t)ea, size, spu->image_id,
+                              q[0],q[1],q[2],q[3], q[4],q[5],q[6],q[7],
+                              q[8],q[9],q[10],q[11], q[12],q[13],q[14],q[15]);
+                      fflush(stderr);
+                  }
+              } }
+        }
     } else if (mfc_is_put(cmd)) {
         /* PUT: local store -> main memory.
          *
@@ -738,20 +745,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * snapshot may be torn, so it gets its event and loses its reservation
          * rather than committing against a line it never saw whole. */
         {
-            extern int  spu_coh_is_reserved(uint32_t);
-            extern void spu_coh_notify_write(uint32_t);
             extern void spu_coh_notify_write_except(uint32_t, const void*);
             extern void spu_lockline_lock(void);
             extern void spu_lockline_unlock(void);
-            extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
-            spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+            if (__builtin_expect(mfc_diag_any(), 0)) {
+                extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+                spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+            }
             uint32_t a0 = (uint32_t)ea & ~127u;
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
-            int span_reserved = 0;
-            for (uint32_t a = a0; ; a += 128u) {
-                if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
-                if (a == a1) break;
-            }
+            int span_reserved = spu_coh_span_reserved(a0, a1);
             /* Lines the unlocked pass left for the locked one: a 16 KiB
              * transfer spans at most 129 lines. */
             uint64_t locked_lines[3] = {0, 0, 0};
@@ -761,7 +764,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 for (uint32_t a = a0; ; a += 128u, i++) {
                     const uint32_t lo = a > ea32 ? a - ea32 : 0u;
                     const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                    if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
+                    if (spu_coh_line_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
                     else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
                     if (a == a1) break;
                 }
@@ -773,7 +776,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                     if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
                         memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
                         spu_coh_notify_write_except(a, spu);
-                    } else if (spu_coh_is_reserved(a)) {
+                    } else if (spu_coh_line_reserved(a)) {
                         spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
                     }
                     if (a == a1) break;
@@ -783,19 +786,31 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 spu_lockline_lock();
                 memcpy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
-                    if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
+                    if (spu_coh_line_reserved(a)) spu_coh_notify_write_except(a, spu);
                     if (a == a1) break;
                 }
                 spu_lockline_unlock();
             } else {
-                memcpy(ea_ptr, ls_ptr, size);
-                for (uint32_t a = a0; ; a += 128u) {
-                    if (spu_coh_is_reserved(a)) {
-                        spu_lockline_lock();
-                        spu_coh_notify_write_except(a, spu);
-                        spu_lockline_unlock();
+                if (size == 8u && (((uintptr_t)ea_ptr & 7u) == 0u)) {
+                    uint64_t w;
+                    memcpy(&w, ls_ptr, 8);
+                    __atomic_store_n((uint64_t*)ea_ptr, w, __ATOMIC_RELEASE);
+                } else if (size == 4u && (((uintptr_t)ea_ptr & 3u) == 0u)) {
+                    uint32_t w;
+                    memcpy(&w, ls_ptr, 4);
+                    __atomic_store_n((uint32_t*)ea_ptr, w, __ATOMIC_RELEASE);
+                } else {
+                    memcpy(ea_ptr, ls_ptr, size);
+                }
+                if (__builtin_expect(spu_coh_span_reserved(a0, a1), 0)) {
+                    for (uint32_t a = a0; ; a += 128u) {
+                        if (spu_coh_line_reserved(a)) {
+                            spu_lockline_lock();
+                            spu_coh_notify_write_except(a, spu);
+                            spu_lockline_unlock();
+                        }
+                        if (a == a1) break;
                     }
-                    if (a == a1) break;
                 }
             }
         }
