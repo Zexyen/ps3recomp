@@ -209,6 +209,10 @@ typedef struct rsx_draw_backend {
     void (*bind_targets)(void* user, const u32* surfaces, u32 count, u32 depth);
     void (*bind_pipeline)(void* user, u32 pipeline);
     void (*bind_vs_constants)(void* user, const void* data, u32 bytes);
+    /* Optional: patch a dirty byte range [offset, offset + bytes) of the
+     * vertex-program constant buffer after an initial bind_vs_constants. */
+    void (*bind_vs_constants_patch)(void* user, u32 offset, const void* data,
+                                    u32 bytes, u32 total_bytes);
     void (*bind_ps_constants)(void* user, const void* data, u32 bytes);
     void (*bind_textures)(void* user, const u32* textures,
                           const rsx_be_sampler_desc* samplers, u32 mask);

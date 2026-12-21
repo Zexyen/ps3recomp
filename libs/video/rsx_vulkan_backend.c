@@ -2605,6 +2605,18 @@ typedef struct vk_eng_obj {
 } vk_eng_obj;
 
 static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
+static u32 s_eview_list[VK_ENG_MAX_OBJ];
+static u32 s_eview_n;
+
+static void vk_eng_eview_remove_handle(u32 handle)
+{
+    for (u32 k = 0; k < s_eview_n; k++) {
+        if (s_eview_list[k] == handle) {
+            s_eview_list[k] = s_eview_list[--s_eview_n];
+            return;
+        }
+    }
+}
 static u32 s_last_presented_surface;
 
 /* Defined with the E2 pipeline state further down. */
@@ -2817,22 +2829,31 @@ static void vk_eng_release(void* user, u32 handle)
             vk_eng_defer_release_snapshot(&s_eobj[handle]);
             return;
         }
-        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+        for (u32 k = s_eview_n; k-- > 0; ) {
+            const u32 i = s_eview_list[k];
             if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
                 vk_destroy_image(&s_eobj[i].im);
                 memset(&s_eobj[i], 0, sizeof s_eobj[i]);
+                s_eview_list[k] = s_eview_list[--s_eview_n];
             }
+        }
         vk_eng_drop_framebuffers_for(handle, 0);
         vk_eng_snapshot_recycle(&s_eobj[handle]);
         memset(&s_eobj[handle], 0, sizeof s_eobj[handle]);
         return;
     }
-    if (s_eobj[handle].kind == VK_ENG_COLOR)
-        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+    if (s_eobj[handle].kind == VK_ENG_VIEW) {
+        vk_eng_eview_remove_handle(handle);
+    } else if (s_eobj[handle].kind == VK_ENG_COLOR) {
+        for (u32 k = s_eview_n; k-- > 0; ) {
+            const u32 i = s_eview_list[k];
             if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
                 vk_destroy_image(&s_eobj[i].im);
                 memset(&s_eobj[i], 0, sizeof s_eobj[i]);
+                s_eview_list[k] = s_eview_list[--s_eview_n];
             }
+        }
+    }
     if (s_eobj[handle].kind == VK_ENG_DEPTH && s_eobj[handle].surface) {
         const u32 snap = s_eobj[handle].surface;
         s_eobj[handle].surface = 0;
@@ -2900,6 +2921,7 @@ static void vk_eng_shutdown(void* user)
     vk_pt_stop();   /* joins the show thread before anything it uses goes */
     vk_eng2_shutdown(user);
     for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) vk_eng_release(user, i);
+    s_eview_n = 0;
     vk_eng_snapshot_pool_drain();
     vk_eb_release();
     vk_destroy_buffer(&s_rb_stage);
@@ -3543,10 +3565,12 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
     (void)user;
     vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
     if (!t) return 0;
-    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+    for (u32 k = 0; k < s_eview_n; k++) {
+        const u32 i = s_eview_list[k];
         if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == surface &&
             s_eobj[i].remap == remap && s_eobj[i].rsx_fmt == rsx_format)
             return i;
+    }
     const u32 hd = vk_eng_alloc();
     if (!hd) return 0;
     vk_eng_obj* o = &s_eobj[hd];
@@ -3555,6 +3579,7 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
     }
     o->kind = VK_ENG_VIEW; o->fmt = t->fmt; o->w = t->w; o->h = t->h;
     o->surface = surface; o->remap = remap; o->rsx_fmt = rsx_format;
+    if (s_eview_n < VK_ENG_MAX_OBJ) s_eview_list[s_eview_n++] = hd;
     return hd;
 }
 /* ---- colour feedback snapshots ---------------------------------------------
@@ -3839,6 +3864,7 @@ static struct {
     float        depth_bounds[2];     /* min, max for the next draw */
     float        depth_bias[2];       /* constant, slope for the next draw */
     float        blend_color[4];      /* r, g, b, a blend constant for the next draw */
+    u32          dyn_dirty;           /* bitmask of dynamic state modified since last batched draw */
     vk_buffer    indices;
     u32          warned;
     /* The split set layout (vk_eng_split_layout) and its one set, made the
@@ -4284,10 +4310,30 @@ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
     }
     const u32 cap = (u32)s_g.ps_off;
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
-    if (bytes == s_e2.vs_bytes && memcmp(s_e2.ucpu, data, bytes) == 0) return;
     memcpy(s_e2.ucpu, data, bytes);
     s_e2.vs_bytes = bytes;
     s_e2.vs_dirty = 1;
+}
+static void vk_eng_bind_vs_constants_patch(void* user, u32 offset, const void* data,
+                                           u32 bytes, u32 total_bytes)
+{
+    (void)user;
+    if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.vs_bytes = 0; s_e2.vs_dirty = 1; return; }
+    if (total_bytes > VK_VPCONST_BYTES) total_bytes = VK_VPCONST_BYTES;
+    const u32 cap = (u32)s_g.ps_off;
+    if (total_bytes > cap) total_bytes = cap;
+    if (offset < total_bytes) {
+        u32 len = bytes;
+        if (offset + len > total_bytes) len = total_bytes - offset;
+        if (len) {
+            memcpy(s_e2.ucpu + offset, data, len);
+            s_e2.vs_dirty = 1;
+        }
+    }
+    if (s_e2.vs_bytes != total_bytes) {
+        s_e2.vs_bytes = total_bytes;
+        s_e2.vs_dirty = 1;
+    }
 }
 static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
@@ -4330,18 +4376,31 @@ static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
 static void vk_eng_set_viewport(void* user, float x, float y, float w, float h)
 {
     (void)user;
+    if (s_e2.have_vp && s_e2.vp[0] == x && s_e2.vp[1] == y && s_e2.vp[2] == w && s_e2.vp[3] == h) return;
     s_e2.vp[0] = x; s_e2.vp[1] = y; s_e2.vp[2] = w; s_e2.vp[3] = h; s_e2.have_vp = 1;
+    s_e2.dyn_dirty |= 1u;
 }
 static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 {
     (void)user;
+    if (s_e2.have_sc && s_e2.sc[0] == x && s_e2.sc[1] == y && s_e2.sc[2] == w && s_e2.sc[3] == h) return;
     s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;
+    s_e2.dyn_dirty |= 2u;
 }
-static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
+static void vk_eng_set_stencil_ref(void* user, u32 ref)
+{
+    (void)user;
+    if (s_e2.stencil_ref == ref) return;
+    s_e2.stencil_ref = ref;
+    s_e2.dyn_dirty |= 4u;
+}
 static void vk_eng_set_blend_color(void* user, const float rgba[4])
 {
     (void)user;
+    if (s_e2.blend_color[0] == rgba[0] && s_e2.blend_color[1] == rgba[1] &&
+        s_e2.blend_color[2] == rgba[2] && s_e2.blend_color[3] == rgba[3]) return;
     memcpy(s_e2.blend_color, rgba, sizeof s_e2.blend_color);
+    s_e2.dyn_dirty |= 8u;
 }
 
 /* Vulkan wants the bounds inside [0, 1] without VK_EXT_depth_range_unrestricted;
@@ -4355,8 +4414,12 @@ static float vk_depth_bound(float v, float open)
 static void vk_eng_set_depth_bounds(void* user, float min, float max)
 {
     (void)user;
-    s_e2.depth_bounds[0] = vk_depth_bound(min, 0.0f);
-    s_e2.depth_bounds[1] = vk_depth_bound(max, 1.0f);
+    const float lo = vk_depth_bound(min, 0.0f);
+    const float hi = vk_depth_bound(max, 1.0f);
+    if (s_e2.depth_bounds[0] == lo && s_e2.depth_bounds[1] == hi) return;
+    s_e2.depth_bounds[0] = lo;
+    s_e2.depth_bounds[1] = hi;
+    s_e2.dyn_dirty |= 16u;
 }
 
 /* Polygon offset. glPolygonOffset's units are steps of the guest depth buffer,
@@ -4367,8 +4430,11 @@ static void vk_eng_set_depth_bounds(void* user, float min, float max)
 static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
 {
     (void)user;
-    s_e2.depth_bias[0] = depth_bits == 16u ? units * 256.0f : units;
+    const float c = depth_bits == 16u ? units * 256.0f : units;
+    if (s_e2.depth_bias[0] == c && s_e2.depth_bias[1] == slope) return;
+    s_e2.depth_bias[0] = c;
     s_e2.depth_bias[1] = slope;
+    s_e2.dyn_dirty |= 32u;
 }
 
 static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
@@ -4588,6 +4654,7 @@ static struct {
     VkDescriptorSet  cur_set;
     u32              cur_dyn[2];
     int              dyn_valid;
+    u32              last_dyn_w, last_dyn_h;
     int              ib_bound;
     VkViewport       cur_vp;
     VkRect2D         cur_sc;
@@ -4928,8 +4995,10 @@ static void vk_eng_defer_release_snapshot(vk_eng_obj* o)
     vk_eb_slot* dsl = vk_eb_defer_slot();
     /* Count views & framebuffers referencing this colour target. */
     u32 nv = 0, nf = 0;
-    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+    for (u32 k = 0; k < s_eview_n; k++) {
+        const u32 i = s_eview_list[k];
         if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) nv++;
+    }
     for (u32 i = 0; i < s_e2.fb_count; i++)
         for (u32 k = 0; k < RSX_BE_MAX_COLOR_TARGETS; k++)
             if (s_e2.fb[i].key[k] == handle) { nf++; break; }
@@ -4938,21 +5007,27 @@ static void vk_eng_defer_release_snapshot(vk_eng_obj* o)
         dsl->def_views_n + nv > VK_EB_MAX_DEF_VIEWS ||
         dsl->def_fbs_n + nf > VK_EB_MAX_DEF_FBS) {
         vk_eng_flush();
-        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+        for (u32 k = s_eview_n; k-- > 0; ) {
+            const u32 i = s_eview_list[k];
             if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
                 vk_destroy_image(&s_eobj[i].im);
                 memset(&s_eobj[i], 0, sizeof s_eobj[i]);
+                s_eview_list[k] = s_eview_list[--s_eview_n];
             }
+        }
         vk_eng_drop_framebuffers_for(handle, 0);
         vk_eng_snapshot_recycle(o);
         memset(o, 0, sizeof *o);
         return;
     }
-    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+    for (u32 k = s_eview_n; k-- > 0; ) {
+        const u32 i = s_eview_list[k];
         if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
             if (s_eobj[i].im.view) dsl->def_views[dsl->def_views_n++] = s_eobj[i].im.view;
             memset(&s_eobj[i], 0, sizeof s_eobj[i]);
+            s_eview_list[k] = s_eview_list[--s_eview_n];
         }
+    }
     vk_eng_drop_framebuffers_for(handle, 1);
     dsl->def_snaps[dsl->def_snaps_n].im     = o->im;
     dsl->def_snaps[dsl->def_snaps_n].fmt    = o->fmt;
@@ -5545,46 +5620,67 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         if (batched) s_eb.cur_pipe = pipe;
     }
-    VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
-    if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
-        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
+    if (!batched || !s_eb.dyn_valid || s_e2.dyn_dirty ||
+        w != s_eb.last_dyn_w || h != s_eb.last_dyn_h) {
+        const u32 dim_dirty = (w != s_eb.last_dyn_w || h != s_eb.last_dyn_h) ? 3u : 0u;
+        const u32 dirty = (!batched || !s_eb.dyn_valid) ? 0x3Fu : (s_e2.dyn_dirty | dim_dirty);
+        if (dirty & 1u) {
+            VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+            if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
+                vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
+            }
+            if (!batched || !s_eb.dyn_valid || memcmp(&s_eb.cur_vp, &vp, sizeof vp) != 0) {
+                pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+                if (batched) s_eb.cur_vp = vp;
+            }
+        }
+        if (dirty & 2u) {
+            VkRect2D sc = { { 0, 0 }, { w, h } };
+            if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
+                u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
+                u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
+                if (x1 > w) x1 = w;
+                if (y1 > h) y1 = h;
+                sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
+                sc.extent.width = x1 > x0 ? x1 - x0 : 0; sc.extent.height = y1 > y0 ? y1 - y0 : 0;
+            }
+            if (!batched || !s_eb.dyn_valid || memcmp(&s_eb.cur_sc, &sc, sizeof sc) != 0) {
+                pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+                if (batched) s_eb.cur_sc = sc;
+            }
+        }
+        if (dirty & 4u) {
+            const u32 sref = s_e2.stencil_ref & 0xFFu;
+            if (!batched || !s_eb.dyn_valid || s_eb.cur_sref != sref) {
+                pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, sref);
+                if (batched) s_eb.cur_sref = sref;
+            }
+        }
+        if (dirty & 8u) {
+            if (!batched || !s_eb.dyn_valid || memcmp(s_eb.cur_bc, s_e2.blend_color, sizeof s_eb.cur_bc) != 0) {
+                pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
+                if (batched) memcpy(s_eb.cur_bc, s_e2.blend_color, sizeof s_eb.cur_bc);
+            }
+        }
+        if ((dirty & 16u) && s_vk.depth_bounds_ok) {
+            if (!batched || !s_eb.dyn_valid || memcmp(s_eb.cur_db, s_e2.depth_bounds, sizeof s_eb.cur_db) != 0) {
+                pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
+                if (batched) memcpy(s_eb.cur_db, s_e2.depth_bounds, sizeof s_eb.cur_db);
+            }
+        }
+        if (dirty & 32u) {
+            if (!batched || !s_eb.dyn_valid || memcmp(s_eb.cur_bias, s_e2.depth_bias, sizeof s_eb.cur_bias) != 0) {
+                pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
+                if (batched) memcpy(s_eb.cur_bias, s_e2.depth_bias, sizeof s_eb.cur_bias);
+            }
+        }
+        if (batched) {
+            s_eb.dyn_valid = 1;
+            s_eb.last_dyn_w = w;
+            s_eb.last_dyn_h = h;
+            s_e2.dyn_dirty = 0;
+        }
     }
-    VkRect2D sc = { { 0, 0 }, { w, h } };
-    if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
-        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
-        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
-        if (x1 > w) x1 = w;
-        if (y1 > h) y1 = h;
-        sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
-        sc.extent.width = x1 > x0 ? x1 - x0 : 0; sc.extent.height = y1 > y0 ? y1 - y0 : 0;
-    }
-    if (!batched || !s_eb.dyn_valid || memcmp(&s_eb.cur_vp, &vp, sizeof vp) != 0) {
-        pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
-        if (batched) s_eb.cur_vp = vp;
-    }
-    if (!batched || !s_eb.dyn_valid || memcmp(&s_eb.cur_sc, &sc, sizeof sc) != 0) {
-        pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
-        if (batched) s_eb.cur_sc = sc;
-    }
-    const u32 sref = s_e2.stencil_ref & 0xFFu;
-    if (!batched || !s_eb.dyn_valid || s_eb.cur_sref != sref) {
-        pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, sref);
-        if (batched) s_eb.cur_sref = sref;
-    }
-    if (!batched || !s_eb.dyn_valid || memcmp(s_eb.cur_bc, s_e2.blend_color, sizeof s_eb.cur_bc) != 0) {
-        pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
-        if (batched) memcpy(s_eb.cur_bc, s_e2.blend_color, sizeof s_eb.cur_bc);
-    }
-    if (s_vk.depth_bounds_ok &&
-        (!batched || !s_eb.dyn_valid || memcmp(s_eb.cur_db, s_e2.depth_bounds, sizeof s_eb.cur_db) != 0)) {
-        pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
-        if (batched) memcpy(s_eb.cur_db, s_e2.depth_bounds, sizeof s_eb.cur_db);
-    }
-    if (!batched || !s_eb.dyn_valid || memcmp(s_eb.cur_bias, s_e2.depth_bias, sizeof s_eb.cur_bias) != 0) {
-        pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
-        if (batched) memcpy(s_eb.cur_bias, s_e2.depth_bias, sizeof s_eb.cur_bias);
-    }
-    if (batched) s_eb.dyn_valid = 1;
     const VkPipelineLayout playout = P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout;
     if (!batched || playout != s_eb.cur_playout || set != s_eb.cur_set ||
         dyn_offs[0] != s_eb.cur_dyn[0] || dyn_offs[1] != s_eb.cur_dyn[1]) {
@@ -5647,6 +5743,7 @@ static rsx_draw_backend s_vk_engine_backend = {
     .bind_targets         = vk_eng_bind_targets,
     .bind_pipeline        = vk_eng_bind_pipeline,
     .bind_vs_constants    = vk_eng_bind_vs_constants,
+    .bind_vs_constants_patch = vk_eng_bind_vs_constants_patch,
     .bind_ps_constants    = vk_eng_bind_ps_constants,
     .bind_textures        = vk_eng_bind_textures,
     .bind_vertex_textures = vk_eng_bind_vertex_textures,

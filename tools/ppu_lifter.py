@@ -141,13 +141,33 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
  * windows, the gcm ref-poll word, the end of the mapping -- still goes there,
  * so the result is the same, just without the call. */
 #include <string.h>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#include <emmintrin.h>
+typedef uint16_t ppu_u16_u __attribute__((aligned(1)));
+typedef uint32_t ppu_u32_u __attribute__((aligned(1)));
+typedef uint64_t ppu_u64_u __attribute__((aligned(1)));
+#define PPU_X64_ATOMIC_UNALIGNED 1
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
 extern uint8_t* vm_base;
 /* Raw (guest byte order) accesses for the byte-reversed and vector forms:
  * aligned ones single-copy atomic, as on Cell -- the same rule as
- * runtime/memory/guest_mem_atomic.h, which the generated code cannot include. */
+ * runtime/memory/guest_mem_atomic.h, which the generated code cannot include.
+ * On x86-64, a volatile aligned(1) load/store compiles to a single mov/movbe
+ * (hardware-atomic when naturally aligned, safe when unaligned, and never
+ * hoisted out of spin loops) without a per-access alignment branch. */
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+#define VM_RAW_LD(T, ea) ({ typedef T _ppu_uT __attribute__((aligned(1))); \
+    *(const volatile _ppu_uT*)(vm_base + (uint32_t)(ea)); })
+#define VM_RAW_ST(T, ea, val) do { typedef T _ppu_uT __attribute__((aligned(1))); \
+    *(volatile _ppu_uT*)(vm_base + (uint32_t)(ea)) = (T)(val); } while (0)
+static inline void vm_raw_ld16(void* dst, uint64_t ea) {
+    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)(vm_base + (uint32_t)ea))); }
+static inline void vm_raw_st16(uint64_t ea, const void* src) {
+    _mm_storeu_si128((__m128i*)(vm_base + (uint32_t)ea), _mm_loadu_si128((const __m128i*)src)); }
+#else
 #define VM_RAW_LD(T, ea) ({ const uint8_t* _p = vm_base + (uint32_t)(ea); T _v; \
     if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
     else memcpy(&_v, _p, sizeof(T)); _v; })
@@ -160,6 +180,7 @@ static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned *
 static inline void vm_raw_st16(uint64_t ea, const void* src) {
     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
     VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+#endif
 extern int      vm_inline_ok;
 extern int      vm_inline_st_ok;
 extern uint32_t ppu_vm_size;
@@ -183,8 +204,9 @@ extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until 
  * tell apart from these globals, so code that reads them directly reloads
  * all of them after every store. Each lifted function takes one copy at entry
  * (PPU_MM_SNAP, emitted by the lifter) and its loads and stores use that.
- * What can change while a function runs -- the SPU reservation bitmap and the
- * store watches -- is still read from the globals.
+ * What can change while a function runs -- the SPU reservation bitmap (before
+ * the first GETLLAR allocates it) and the store watches -- is still read from
+ * the globals unless PPU_FAST_MM snapshots the diagnostic watches at entry.
  *
  * The copy holds the inline range as one span from 0x10000: not the null
  * page, not the raw SPU windows from 0xE0000000, nothing past the end of the
@@ -195,19 +217,52 @@ extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until 
  * word, special only to vm_write32 (a store there can wake the FIFO walker,
  * as the hardware sees put whoever writes it), so only the 32-bit store tests
  * that. */
-typedef struct ppu_mm { uint8_t* vb; int64_t ld_span, st_span; uint32_t poll, put; } ppu_mm;
+typedef struct ppu_mm {
+    uint8_t* vb;
+    const unsigned char* coh_bits;
+    int64_t ld_span, st_span;
+    uint32_t poll, put;
+} ppu_mm;
+#ifdef PPU_FAST_MM
+#ifndef PPU_MM_GLOB_DEFINED
+#define PPU_MM_GLOB_DEFINED
+typedef struct ppu_mm_glob {
+    uint8_t* vb;
+    int64_t  ld_span, st_span;
+    uint32_t poll, put;
+} ppu_mm_glob;
+#endif
+#ifdef __cplusplus
+extern "C" ppu_mm_glob g_ppu_mm;
+#else
+extern ppu_mm_glob g_ppu_mm;
+#endif
+static inline ppu_mm ppu_mm_take(void)
+{
+    ppu_mm m;
+    m.vb = g_ppu_mm.vb;
+    m.coh_bits = g_spu_coh_bits;
+    m.ld_span = g_ppu_mm.ld_span;
+    m.st_span = g_ppu_mm.st_span;
+    m.poll = g_ppu_mm.poll;
+    m.put  = g_ppu_mm.put;
+    return m;
+}
+#else
 static inline ppu_mm ppu_mm_take(void)
 {
     const uint32_t hi = (ppu_vm_size != 0 && ppu_vm_size < 0xE0000000u) ? ppu_vm_size : 0xE0000000u;
     const int64_t span = hi > 0x10000u ? (int64_t)(hi - 0x10000u) : 0;
     ppu_mm m;
     m.vb = vm_base;
+    m.coh_bits = g_spu_coh_bits;
     m.ld_span = vm_inline_ok ? span : 0;
     m.st_span = (vm_inline_ok && vm_inline_st_ok) ? span : 0;
     m.poll = ppu_hle_inject_base + 0x2008u;   /* the gcm ref-poll word: vm_read32 */
     m.put  = ppu_hle_inject_base + 0x2000u;   /* the gcm put word: vm_write32 */
     return m;
 }
+#endif
 /* [ea, ea + n) inside [0x10000, 0x10000 + span). Below 0x10000 the 32-bit
  * subtraction wraps past any span. Signed, so span - n is computed once per
  * function and a span of 0 still turns everything away. */
@@ -221,10 +276,17 @@ static inline int vm_mm_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
 }
 static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
 {
+#ifdef PPU_FAST_MM
+    if (!__builtin_expect(vm_mm_in(m->st_span, ea, n), 1))
+        return 0;
+#else
     if (!__builtin_expect(vm_mm_in(m->st_span, ea, n), 1) ||
         __builtin_expect((g_barrier_sync_watch | g_null_sweep_hi) != 0, 0))
         return 0;
-    const unsigned char* bits = g_spu_coh_bits;
+#endif
+    /* Once allocated on the first GETLLAR, g_spu_coh_bits never moves, so
+     * m->coh_bits stays in a register across stores without reloading. */
+    const unsigned char* bits = __builtin_expect(m->coh_bits != NULL, 1) ? m->coh_bits : g_spu_coh_bits;
     if (bits) { const uint32_t line = ea >> 7; if ((bits[line >> 3] >> (line & 7)) & 1u) return 0; }
     return 1;
 }
@@ -238,30 +300,45 @@ static inline uint16_t vm_read16_mm(const ppu_mm* m, uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect(vm_mm_ok(m, ea, 2), 1)) {   /* aligned: single-copy atomic, as on Cell */
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+        return __builtin_bswap16(*(const volatile ppu_u16_u*)(m->vb + ea));
+#else
         uint16_t v;
         if (!(ea & 1u)) v = __atomic_load_n((const uint16_t*)(m->vb + ea), __ATOMIC_RELAXED);
         else memcpy(&v, m->vb + ea, 2);
-        return __builtin_bswap16(v); }
+        return __builtin_bswap16(v);
+#endif
+    }
     return vm_read16(a);
 }
 static inline uint32_t vm_read32_mm(const ppu_mm* m, uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect(vm_mm_ok(m, ea, 4), 1) && __builtin_expect(ea != m->poll, 1)) {   /* aligned: single-copy atomic, as on Cell */
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+        return __builtin_bswap32(*(const volatile ppu_u32_u*)(m->vb + ea));
+#else
         uint32_t v;
         if (!(ea & 3u)) v = __atomic_load_n((const uint32_t*)(m->vb + ea), __ATOMIC_RELAXED);
         else memcpy(&v, m->vb + ea, 4);
-        return __builtin_bswap32(v); }
+        return __builtin_bswap32(v);
+#endif
+    }
     return vm_read32(a);
 }
 static inline uint64_t vm_read64_mm(const ppu_mm* m, uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect(vm_mm_ok(m, ea, 8), 1)) {   /* aligned: single-copy atomic, as on Cell */
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+        return __builtin_bswap64(*(const volatile ppu_u64_u*)(m->vb + ea));
+#else
         uint64_t v;
         if (!(ea & 7u)) v = __atomic_load_n((const uint64_t*)(m->vb + ea), __ATOMIC_RELAXED);
         else memcpy(&v, m->vb + ea, 8);
-        return __builtin_bswap64(v); }
+        return __builtin_bswap64(v);
+#endif
+    }
     return vm_read64(a);
 }
 static inline void vm_write8_mm(const ppu_mm* m, uint64_t a, uint8_t v)
@@ -275,8 +352,12 @@ static inline void vm_write16_mm(const ppu_mm* m, uint64_t a, uint16_t v)
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect(vm_mm_st_ok(m, ea, 2), 1)) {   /* aligned: single-copy atomic, as on Cell */
         const uint16_t be = __builtin_bswap16(v);
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+        *(volatile ppu_u16_u*)(m->vb + ea) = be;
+#else
         if (!(ea & 1u)) __atomic_store_n((uint16_t*)(m->vb + ea), be, __ATOMIC_RELAXED);
         else memcpy(m->vb + ea, &be, 2);
+#endif
         return; }
     vm_write16(a, v);
 }
@@ -285,8 +366,12 @@ static inline void vm_write32_mm(const ppu_mm* m, uint64_t a, uint32_t v)
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect(vm_mm_st_ok(m, ea, 4), 1) && __builtin_expect(ea != m->put, 1)) {
         const uint32_t be = __builtin_bswap32(v);
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+        *(volatile ppu_u32_u*)(m->vb + ea) = be;
+#else
         if (!(ea & 3u)) __atomic_store_n((uint32_t*)(m->vb + ea), be, __ATOMIC_RELAXED);
         else memcpy(m->vb + ea, &be, 4);
+#endif
         return; }
     vm_write32(a, v);
 }
@@ -295,8 +380,12 @@ static inline void vm_write64_mm(const ppu_mm* m, uint64_t a, uint64_t v)
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect(vm_mm_st_ok(m, ea, 8), 1)) {
         const uint64_t be = __builtin_bswap64(v);
+#ifdef PPU_X64_ATOMIC_UNALIGNED
+        *(volatile ppu_u64_u*)(m->vb + ea) = be;
+#else
         if (!(ea & 7u)) __atomic_store_n((uint64_t*)(m->vb + ea), be, __ATOMIC_RELAXED);
         else memcpy(m->vb + ea, &be, 8);
+#endif
         return; }
     vm_write64(a, v);
 }

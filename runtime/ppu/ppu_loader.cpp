@@ -1568,6 +1568,7 @@ static inline int vm_oob(uint32_t a, uint32_t n)
  * out to scribble higher. */
 extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
+extern "C" void ppu_mm_refresh(void);
 extern "C" uint32_t g_null_sweep_hi = 0;   /* 0 = not sweeping */
 static uint32_t g_null_sweep_last = 0;
 static unsigned g_null_sweep_tid = 0;
@@ -1581,7 +1582,8 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
       if (sweep < 0) { const char* e = getenv("PS3_NULL_SWEEP"); sweep = e ? 1 : 0; }
       if (sweep) { g_null_sweep_hi = 1; g_null_sweep_last = a;
                    g_null_sweep_tid = g_active_ctx
-                                    ? (unsigned)g_active_ctx->thread_id : 0u; } }
+                                    ? (unsigned)g_active_ctx->thread_id : 0u;
+                   ppu_mm_refresh(); } }
     { static long n = 0;
       enum { NW_MAX = 8 };
       long i = n++;
@@ -1641,6 +1643,7 @@ static int vm_null_sweep(uint32_t a)
         return 1;                       /* still the same sweep: drop */
     }
     g_null_sweep_hi = 0;                /* pattern broken: it is over */
+    ppu_mm_refresh();
     { static int said = 0;
       if (!said) { said = 1;
           fprintf(stderr, "[null-write] sweep contained, ended at 0x%08X\n",
@@ -1846,6 +1849,28 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
  * stores (vm_write*_inl) likewise for the store diagnostics. */
 extern "C" int vm_inline_ok = 0;
 extern "C" int vm_inline_st_ok = 0;
+extern "C" {
+#ifndef PPU_MM_GLOB_DEFINED
+#define PPU_MM_GLOB_DEFINED
+typedef struct ppu_mm_glob {
+    uint8_t* vb;
+    int64_t  ld_span, st_span;
+    uint32_t poll, put;
+} ppu_mm_glob;
+#endif
+ppu_mm_glob g_ppu_mm = {};
+void ppu_mm_refresh(void)
+{
+    const uint32_t hi = (ppu_vm_size != 0 && ppu_vm_size < 0xE0000000u) ? ppu_vm_size : 0xE0000000u;
+    const int64_t span = hi > 0x10000u ? (int64_t)(hi - 0x10000u) : 0;
+    g_ppu_mm.vb = vm_base;
+    g_ppu_mm.ld_span = vm_inline_ok ? span : 0;
+    g_ppu_mm.st_span = (vm_inline_ok && vm_inline_st_ok &&
+                        (g_barrier_sync_watch | g_null_sweep_hi) == 0) ? span : 0;
+    g_ppu_mm.poll = ppu_hle_inject_base + 0x2008u;
+    g_ppu_mm.put  = ppu_hle_inject_base + 0x2000u;
+}
+}
 static int s_icall_diag = 1;
 static struct VmInlineInit {
     VmInlineInit() {
@@ -2399,13 +2424,25 @@ static ppu_fn ppu_lookup(uint32_t a);
  * count they were found under; any later registration retires them. */
 static inline ppu_fn ppu_lookup_icall(uint32_t a)
 {
-    struct IcSlot { uint32_t addr, gen; ppu_fn fn; };
-    static PPU_THREAD_LOCAL IcSlot t_ic[2048];
-    IcSlot& s = t_ic[((a >> 2) ^ (a >> 13)) & 2047u];
+    if (__builtin_expect(a == 0, 0)) return nullptr;
+    struct IcSet { uint32_t a0, a1; ppu_fn f0, f1; };
+    static PPU_THREAD_LOCAL IcSet    t_ic[512];
+    static PPU_THREAD_LOCAL uint32_t t_ic_gen;
     const uint32_t gen = __atomic_load_n(&g_fn_gen, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(s.addr == a && s.gen == gen && s.fn != nullptr, 1)) return s.fn;
+    if (__builtin_expect(t_ic_gen != gen, 0)) {
+        memset(t_ic, 0, sizeof t_ic);
+        t_ic_gen = gen;
+    }
+    IcSet& s = t_ic[((a >> 2) ^ (a >> 11)) & 511u];
+    if (__builtin_expect(s.a0 == a, 1)) return s.f0;
+    if (__builtin_expect(s.a1 == a, 1)) {
+        const ppu_fn fn = s.f1;
+        s.a1 = s.a0; s.f1 = s.f0;
+        s.a0 = a;    s.f0 = fn;
+        return fn;
+    }
     ppu_fn fn = ppu_lookup(a);
-    if (fn) { s.addr = a; s.gen = gen; s.fn = fn; }
+    if (fn) { s.a1 = s.a0; s.f1 = s.f0; s.a0 = a; s.f0 = fn; }
     return fn;
 }
 
@@ -2454,6 +2491,7 @@ extern "C" void ydkj_memmove_0036FA74(ppu_context* ctx)
  * address->function hash map. The host boot harness calls this once at startup. */
 extern "C" void ppu_recomp_register(void)
 {
+    ppu_mm_refresh();
     for (uint64_t i = 0; i < function_table_count; i++)
         ppu_register_function(function_table[i].addr, function_table[i].func);
     /* Override the mis-lifted optimized memmove with a correct native one. */
@@ -4310,6 +4348,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      * killed run loses at most one interval (runtime/platform/ps3_stdio.h).
      * PS3_STDIO_UNBUFFERED=1 restores the old unbuffered stdout. */
     ps3_stdio_init();
+    ppu_mm_refresh();
 
     g_ppu_thread_entry_trampoline = ppu_thread_entry_trampoline;
     uint32_t code = 0, toc = 0;

@@ -1147,10 +1147,10 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
  * vtable path's target_for binds by. Resolution stops at the first member
  * that cannot be created, as that path stops at the first gap. Returns how
  * many were resolved, or 0. */
-static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+static u32 eng_current_target_set_sf(const rsx_dsp_surface* sf_in,
+                                     u32 slots[RSX_BE_MAX_COLOR_TARGETS])
 {
-    rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    const rsx_dsp_surface sf = *sf_in;
     /* SET_SURFACE_COLOR_TARGET 2 selects B alone; every other value starts at
      * A, and the MRT selectors add B, C and D on top of it. */
     const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
@@ -1186,6 +1186,13 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
         slots[n++] = slot;
     }
     return n;
+}
+
+static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+{
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx, &sf);
+    return eng_current_target_set_sf(&sf, slots);
 }
 
 /* ---- coherence with guest memory around 2D transfers ------------------- */
@@ -1773,15 +1780,39 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
     if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
     const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
     if (!src) { *readable = 0; return 0; }
-    u64 hash = 1469598103934665603ull;
-    for (u32 i = 0; i + 64 <= span; i += ENG_TEXHASH_STRIDE)
-        for (u32 k = 0; k < 64; k += 8) {
-            u64 word;
-            memcpy(&word, src + i + k, sizeof(word));
-            hash = (hash ^ word) * 1099511628211ull;
-        }
-    for (u32 i = span > 64 ? span - 64 : 0; i < span; i++)
-        hash = (hash ^ src[i]) * 1099511628211ull;
+    static const u64 P = 1099511628211ull;
+    u64 h0 = 1469598103934665603ull;
+    u64 h1 = h0 ^ 0x9E3779B97F4A7C15ull;
+    u64 h2 = h0 ^ 0xBF58476D1CE4E5B9ull;
+    u64 h3 = h0 ^ 0x94D049BB133111EBull;
+    for (u32 i = 0; i + 64u <= span; i += ENG_TEXHASH_STRIDE) {
+        u64 w0, w1, w2, w3, w4, w5, w6, w7;
+        const u8* p = src + i;
+        memcpy(&w0, p +  0, 8); memcpy(&w1, p +  8, 8);
+        memcpy(&w2, p + 16, 8); memcpy(&w3, p + 24, 8);
+        h0 = (h0 ^ w0) * P; h1 = (h1 ^ w1) * P;
+        h2 = (h2 ^ w2) * P; h3 = (h3 ^ w3) * P;
+        memcpy(&w4, p + 32, 8); memcpy(&w5, p + 40, 8);
+        memcpy(&w6, p + 48, 8); memcpy(&w7, p + 56, 8);
+        h0 = (h0 ^ w4) * P; h1 = (h1 ^ w5) * P;
+        h2 = (h2 ^ w6) * P; h3 = (h3 ^ w7) * P;
+    }
+    if (span >= 64u) {
+        const u8* p = src + (span - 64u);
+        u64 w0, w1, w2, w3, w4, w5, w6, w7;
+        memcpy(&w0, p +  0, 8); memcpy(&w1, p +  8, 8);
+        memcpy(&w2, p + 16, 8); memcpy(&w3, p + 24, 8);
+        h0 = (h0 ^ w0) * P; h1 = (h1 ^ w1) * P;
+        h2 = (h2 ^ w2) * P; h3 = (h3 ^ w3) * P;
+        memcpy(&w4, p + 32, 8); memcpy(&w5, p + 40, 8);
+        memcpy(&w6, p + 48, 8); memcpy(&w7, p + 56, 8);
+        h0 = (h0 ^ w4) * P; h1 = (h1 ^ w5) * P;
+        h2 = (h2 ^ w6) * P; h3 = (h3 ^ w7) * P;
+    } else {
+        for (u32 i = 0; i < span; i++)
+            h0 = (h0 ^ src[i]) * P;
+    }
+    u64 hash = ((h0 ^ h1) * P ^ h2) * P ^ h3;
     *readable = 1;
     return hash;
 }
@@ -2274,13 +2305,13 @@ static void eng_texture_decode_invalidate(u32 method, u32 arg)
         g.decoded_textures_valid &= ~(1u << unit);
 }
 
-static void eng_get_texture(u32 unit, rsx_dsp_texture* out)
+static inline const rsx_dsp_texture* eng_get_texture_ptr(u32 unit)
 {
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
     if (s_texture_decode_bypass == 1) {
         s_texture_decodes++;
-        rsx_dsp_get_texture(&g.rsx, unit, out);
-        return;
+        rsx_dsp_get_texture(&g.rsx, unit, &g.decoded_textures[unit]);
+        return &g.decoded_textures[unit];
     }
 #endif
     if (!(g.decoded_textures_valid & (1u << unit))) {
@@ -2290,7 +2321,12 @@ static void eng_get_texture(u32 unit, rsx_dsp_texture* out)
         rsx_dsp_get_texture(&g.rsx, unit, &g.decoded_textures[unit]);
         g.decoded_textures_valid |= 1u << unit;
     }
-    *out = g.decoded_textures[unit];
+    return &g.decoded_textures[unit];
+}
+
+static void eng_get_texture(u32 unit, rsx_dsp_texture* out)
+{
+    *out = *eng_get_texture_ptr(unit);
 }
 
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
@@ -2300,13 +2336,19 @@ void rsx_draw_engine_test_get_texture(u32 unit, rsx_dsp_texture* out)
 
 /* ---- pipelines ----------------------------------------------------------- */
 
+static inline u64 eng_mix_u64(u64 h, u64 v)
+{
+    return (h ^ v) * 1099511628211ull;
+}
+
 static u32 eng_vtex_mask(void)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
-        rsx_dsp_vertex_texture vt;
-        rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
-        if (vt.enabled && vt.width && vt.height) mask |= 1u << u;
+        const u32 base = 0x0900u + u * 0x20u;
+        if (!(rsx_dsp_reg(&g.rsx, base + 0x0Cu) >> 31)) continue;
+        const u32 rect = rsx_dsp_reg(&g.rsx, base + 0x18u);
+        if ((rect >> 16) && (rect & 0xFFFFu)) mask |= 1u << u;
     }
     return mask;
 }
@@ -2324,9 +2366,8 @@ static u32 eng_volume_mask(void)
     if (!g.be->texture_create_3d || !g.be->texture_upload_3d) return 0;
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
-        rsx_dsp_texture t;
-        eng_get_texture(u, &t);
-        if (t.enabled && !t.cubemap && t.dimension == 3 && t.depth > 1 && t.width && t.height)
+        const rsx_dsp_texture* t = eng_get_texture_ptr(u);
+        if (t->enabled && !t->cubemap && t->dimension == 3 && t->depth > 1 && t->width && t->height)
             mask |= 1u << u;
     }
     return mask;
@@ -2336,16 +2377,32 @@ static u32 eng_cube_mask(void)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
-        rsx_dsp_texture t;
-        eng_get_texture(u, &t);
+        const rsx_dsp_texture* t = eng_get_texture_ptr(u);
         /* A cube face is square by construction, so a non-square image
          * cannot be one; the fragment program is compiled against this mask
          * and a texturecube slot filled with a 2D texture is a validation
          * failure, not a wrong pixel. */
-        if (t.enabled && t.cubemap && t.width && t.width == t.height)
+        if (t->enabled && t->cubemap && t->width && t->width == t->height)
             mask |= 1u << u;
     }
     return mask;
+}
+
+static void eng_cube_vol_masks(u32* out_cube, u32* out_vol)
+{
+    const int allow_3d = (g.be->texture_create_3d && g.be->texture_upload_3d);
+    u32 cm = 0, vm = 0;
+    for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+        const rsx_dsp_texture* t = eng_get_texture_ptr(u);
+        if (!t->enabled || !t->width || !t->height) continue;
+        if (t->cubemap) {
+            if (t->width == t->height) cm |= 1u << u;
+        } else if (allow_3d && t->dimension == 3 && t->depth > 1) {
+            vm |= 1u << u;
+        }
+    }
+    *out_cube = cm;
+    *out_vol = vm;
 }
 
 /* Are both of the guest's own programs resident? One answer, used by the
@@ -2403,7 +2460,7 @@ typedef struct {
 static eng_vp_acache_entry s_vp_acache[ENG_VP_ACACHE_N];
 static u32 s_vp_acache_next;
 
-#define ENG_FP_ACACHE_N 64u
+#define ENG_FP_ACACHE_N 256u
 #define ENG_FP_ACACHE_MAX_BYTES 4096u
 typedef struct {
     int valid;
@@ -2776,11 +2833,13 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                             rsx_be_format rt_fmt, u32 rt_count,
                             const eng_surface* target_surf,
                             int* out_fixed,
-                            u32* out_tex_used, u64* out_fp_hash)
+                            u32* out_tex_used, u64* out_fp_hash,
+                            u32* out_vtex_mask)
 {
     *out_fixed = 1;
     *out_tex_used = 0;
     *out_fp_hash = 0;
+    if (out_vtex_mask) *out_vtex_mask = 0;
     const u8* vp_uc = NULL;
     const u8* fp_uc = NULL;
     u32 vp_instrs = 0, fp_size = 0;
@@ -2796,7 +2855,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
             const int fp_tiled = eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
             if (!fp_tiled) {
-                eng_fp_acache_entry* ce = &s_fp_acache[((fp_off >> 4) ^ (fp_loc * 31u)) & (ENG_FP_ACACHE_N - 1u)];
+                eng_fp_acache_entry* ce = &s_fp_acache[((fp_off >> 4) ^ (fp_off >> 12) ^ (fp_loc * 31u)) & (ENG_FP_ACACHE_N - 1u)];
                 if (ce->valid && ce->loc == fp_loc && ce->off == fp_off) {
                     const u8* p = eng_guest_ptr(NULL, fp_loc, fp_off, ce->size);
                     if (p && memcmp(ce->bytes, p, ce->size) == 0) {
@@ -2849,9 +2908,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
         rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
         rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
-    const u32 cube_mask = eng_cube_mask();
-    const u32 vol_mask = eng_volume_mask();
+    u32 cube_mask = 0, vol_mask = 0;
+    eng_cube_vol_masks(&cube_mask, &vol_mask);
     const u32 vtex_mask = eng_vtex_mask();
+    if (out_vtex_mask) *out_vtex_mask = vtex_mask;
     /* BRB/CLB outcomes are baked into the program: the branch bits are
      * identity only for a program that tests them. */
     const int vp_branch_bits_used = !fixed && vpa->branch_bits_used;
@@ -2885,43 +2945,42 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
 #endif
         inspect_units &= inspect_units - 1u;
         const u32 bit = 1u << u;
-        rsx_dsp_texture t;
-        eng_get_texture(u, &t);
+        const rsx_dsp_texture* t = eng_get_texture_ptr(u);
         if (sampled_units & bit) {
-            rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension,
-                t.cubemap, t.mipmaps, t.filter, t.wrap, t.control0);
+            rsx_fp_shadow_desc_from_texture(&shadow[u], t->format, t->dimension,
+                t->cubemap, t->mipmaps, t->filter, t->wrap, t->control0);
             if (shadow[u].enabled) {
                 shadow_mask |= bit;
-                if (shadow[u].unnormalized && g.res_scale_pct != 100u && t.width && t.height) {
+                if (shadow[u].unnormalized && g.res_scale_pct != 100u && t->width && t->height) {
                     for (u32 zi = 0; zi < g.n_zdepths; zi++) {
-                        if (g.zdepths[zi].location == t.location &&
-                            g.zdepths[zi].offset == t.offset && g.zdepths[zi].scaled) {
+                        if (g.zdepths[zi].location == t->location &&
+                            g.zdepths[zi].offset == t->offset && g.zdepths[zi].scaled) {
                             shadow_unnorm_mask |= bit;
-                            shadow_unnorm_dim[u][0] = t.width;
-                            shadow_unnorm_dim[u][1] = t.height;
+                            shadow_unnorm_dim[u][0] = t->width;
+                            shadow_unnorm_dim[u][1] = t->height;
                             break;
                         }
                     }
                 }
             }
         }
-        if (t.enabled) {
+        if (t->enabled) {
             if (gelig & bit) {
-                const u8 gm = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+                const u8 gm = rsx_texture_gamma_mask(t->format, t->remap, t->filter, t->wrap);
                 gamma_masks[u] = gm;
                 if (gm) gamma_units |= bit;
             }
             if (eelig & bit) {
-                const u8 em = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+                const u8 em = rsx_texture_expand_mask(t->format, t->remap, t->filter, t->wrap);
                 expand_masks[u] = em;
                 if (em) expand_units |= bit;
             }
             if ((fixed || (sampled_units & bit)) && !(shadow_mask & bit) &&
-                (t.format & RSX_TEX_FMT_UNNORM) && t.width && t.height) {
+                (t->format & RSX_TEX_FMT_UNNORM) && t->width && t->height) {
                 unnorm_mask |= bit;
-                unnorm_dim[u][0] = t.width;
-                unnorm_dim[u][1] = t.height;
-                unnorm_dim[u][2] = t.depth;
+                unnorm_dim[u][0] = t->width;
+                unnorm_dim[u][1] = t->height;
+                unnorm_dim[u][2] = t->depth;
             }
         }
     }
@@ -2984,47 +3043,41 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      * and the structural render state. */
     u64 key = 1469598103934665603ull;
     if (fixed) {
-        static const u32 fixed_tag = 0x4E464958u;   /* "XIFN" */
-        key = eng_fnv1a(&fixed_tag, sizeof fixed_tag, key);
+        key = eng_mix_u64(key, 0x4E464958ull);      /* "XIFN" */
     } else {
         key = vpa->hash;
-        if (vp_branch_bits_used) key = eng_fnv1a(&vp_branch_bits, sizeof vp_branch_bits, key);
+        if (vp_branch_bits_used) key = eng_mix_u64(key, (u64)vp_branch_bits);
         const u64 fp_sh = fpa ? fpa->struct_hash : rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull);
         if (!fp_sh) return 0;
-        key = eng_fnv1a(&fp_sh, sizeof fp_sh, key);
-        const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
-        key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
-        if (srgb_output) key = eng_fnv1a(&srgb_output, sizeof srgb_output, key);
+        key = eng_mix_u64(key, fp_sh);
+        const u64 pack0 = ((u64)(fp_ctrl & 0x4Eu)) | ((u64)srgb_output << 8) |
+                          ((u64)cube_mask << 16) | ((u64)vol_mask << 32) |
+                          ((u64)vtex_mask << 48);
+        key = eng_mix_u64(key, pack0);
         if (gamma_units) key = eng_fnv1a(gamma_masks, sizeof gamma_masks, key);
         if (expand_units) key = eng_fnv1a(expand_masks, sizeof expand_masks, key);
-        key = eng_fnv1a(&cube_mask, sizeof cube_mask, key);
-        if (vol_mask) key = eng_fnv1a(&vol_mask, sizeof vol_mask, key);
         if (shadow_mask) {
-            key = eng_fnv1a(&shadow_mask, sizeof shadow_mask, key);
+            key = eng_mix_u64(key, (u64)shadow_mask);
             key = eng_fnv1a(shadow, sizeof shadow, key);
         }
-        key = eng_fnv1a(&vtex_mask, sizeof vtex_mask, key);
-        if (ucp) key = eng_fnv1a(&ucp, sizeof ucp, key);
-        if (dbz) { const u32 tag = 0x5A424400u | dbz; key = eng_fnv1a(&tag, sizeof tag, key); }
-        key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
-        if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
-        if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
+        if (ucp) key = eng_mix_u64(key, (u64)ucp);
+        if (dbz) key = eng_mix_u64(key, (u64)(0x5A424400u | dbz));
+        if (unnorm_mask) {
+            key = eng_mix_u64(key, (u64)unnorm_mask);
+            key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
+        }
+        if (wpos_scaled) key = eng_mix_u64(key, (u64)wpos_grid[0] | ((u64)wpos_grid[1] << 32));
         if (res_wpos_scaled) {
-            static const u32 rws_tag = 0x52575353u;   /* "SSWR" */
-            key = eng_fnv1a(&rws_tag, sizeof rws_tag, key);
+            key = eng_mix_u64(key, 0x52575353ull);  /* "SSWR" */
             key = eng_fnv1a(wpos_inv, sizeof wpos_inv, key);
         }
         if (shadow_unnorm_mask) {
-            key = eng_fnv1a(&shadow_unnorm_mask, sizeof shadow_unnorm_mask, key);
+            key = eng_mix_u64(key, (u64)shadow_unnorm_mask);
             key = eng_fnv1a(shadow_unnorm_dim, sizeof shadow_unnorm_dim, key);
         }
     }
-    key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
-    key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
-    key = eng_fnv1a(&rt_fmt, sizeof rt_fmt, key);
-    /* How many colour attachments the pass will have is pipeline identity:
-     * a host API matches the two against each other. */
-    key = eng_fnv1a(&rt_count, sizeof rt_count, key);
+    key = eng_mix_u64(key, ((u64)layout->mask) | ((u64)layout->stride << 16) |
+                           ((u64)(u32)rt_fmt << 32) | ((u64)rt_count << 48));
     key = rsx_draw_engine_hash_render_state(rs, key);
 
     u32 slot = eng_pipeline_slot(key);
@@ -3265,6 +3318,208 @@ static int dc_reserve_indices(u32 count)
  * than fetching a phantom vertex wherever the restart sentinel appears, then
  * collapse repeated references and fetch each unique vertex once.
  * rsx_live_draw.c's fetch_batches_hoisted (4165-4292). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int dc_remap_u16_fast(const u8* const* runs, const u32* bcounts, u32 n_idx,
+                             u32 base_index, int restart_en, u32 restart_val,
+                             u32* __restrict__ occ, rsx_vertex_ref* __restrict__ refs,
+                             u32* __restrict__ map, u32 gen_hi,
+                             u32* out_src_n, u32* out_unique,
+                             u32* out_min_vid, u32* out_max_vid,
+                             u32* out_fb, u32* out_fi)
+{
+    u32 src_n = 0, unique = 0;
+    u32 min_vid = 0xFFFFFFFFu, max_vid = 0;
+    u32 fb = 0, fi = 0;
+    int overflow = 0;
+#define DC_REMAP_STEP(V, OFF) do {                                      \
+    const u32 _vid = (u32)(V);                                          \
+    const u32 _ent = map[_vid];                                         \
+    const u32 _is_new = (_ent < gen_hi);                                \
+    const u32 _idx = _is_new ? unique : (_ent - gen_hi);                \
+    refs[unique].vertex_id = _vid;                                      \
+    refs[unique].base_index = base_index;                               \
+    map[_vid] = gen_hi + _idx;                                          \
+    occ_p[(OFF)] = _idx;                                                \
+    unique += _is_new;                                                  \
+} while (0)
+#if defined(__SSE4_1__)
+    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+    const __m128i hi_mask = _mm_set1_epi16((short)0xC000);
+    const int rv_in_low = restart_en && (restart_val < 16384u);
+    const __m128i v_rv = _mm_set1_epi16((short)(u16)restart_val);
+    __m128i vmin_v = _mm_set1_epi16((short)0xFFFF);
+    __m128i vmax_v = _mm_setzero_si128();
+    int used_simd = 0;
+    for (u32 b = 0; b < n_idx; b++) {
+        const u8* run = runs[b];
+        const u32 bcount = bcounts[b];
+        u32 i = 0;
+        if (!rv_in_low) {
+            /* Fast path: !restart_en, or restart_val >= 16384 (e.g. 0xFFFF).
+             * hi_mask (0xC000) catches both vid >= 16384 and 0xFFFF in 1 ptest. */
+            for (; i + 8u <= bcount; ) {
+                __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(run + (size_t)i * 2u)), bswap16);
+                if (__builtin_expect(_mm_testz_si128(v, hi_mask), 1)) {
+                    vmin_v = _mm_min_epu16(vmin_v, v);
+                    vmax_v = _mm_max_epu16(vmax_v, v);
+                    used_simd = 1;
+                    const u64 lo = (u64)_mm_cvtsi128_si64(v);
+                    const u64 hi = (u64)_mm_extract_epi64(v, 1);
+                    u32* __restrict__ occ_p = occ + src_n;
+                    DC_REMAP_STEP(lo & 0xFFFFu, 0);
+                    DC_REMAP_STEP((lo >> 16) & 0xFFFFu, 1);
+                    DC_REMAP_STEP((lo >> 32) & 0xFFFFu, 2);
+                    DC_REMAP_STEP(lo >> 48, 3);
+                    DC_REMAP_STEP(hi & 0xFFFFu, 4);
+                    DC_REMAP_STEP((hi >> 16) & 0xFFFFu, 5);
+                    DC_REMAP_STEP((hi >> 32) & 0xFFFFu, 6);
+                    DC_REMAP_STEP(hi >> 48, 7);
+                    src_n += 8u;
+                    i += 8u;
+                } else {
+                    if (!restart_en) break;
+                    const u32 end8 = i + 8u;
+                    for (; i < end8; i++) {
+                        u16 raw16;
+                        memcpy(&raw16, run + (size_t)i * 2u, 2);
+                        const u32 vid = (u32)__builtin_bswap16(raw16);
+                        if (vid == restart_val) {
+                            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n))
+                                return -1;
+                            continue;
+                        }
+                        if (__builtin_expect(vid >= 16384u, 0)) {
+                            fb = b; fi = i; overflow = 1; break;
+                        }
+                        if (vid < min_vid) min_vid = vid;
+                        if (vid > max_vid) max_vid = vid;
+                        u32* __restrict__ occ_p = occ + src_n++;
+                        DC_REMAP_STEP(vid, 0);
+                    }
+                    if (overflow) break;
+                }
+            }
+        } else {
+            for (; i + 8u <= bcount; ) {
+                __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(run + (size_t)i * 2u)), bswap16);
+                const int ok8 = _mm_testz_si128(v, hi_mask) &&
+                                (_mm_movemask_epi8(_mm_cmpeq_epi16(v, v_rv)) == 0);
+                if (__builtin_expect(ok8, 1)) {
+                    vmin_v = _mm_min_epu16(vmin_v, v);
+                    vmax_v = _mm_max_epu16(vmax_v, v);
+                    used_simd = 1;
+                    const u64 lo = (u64)_mm_cvtsi128_si64(v);
+                    const u64 hi = (u64)_mm_extract_epi64(v, 1);
+                    u32* __restrict__ occ_p = occ + src_n;
+                    DC_REMAP_STEP(lo & 0xFFFFu, 0);
+                    DC_REMAP_STEP((lo >> 16) & 0xFFFFu, 1);
+                    DC_REMAP_STEP((lo >> 32) & 0xFFFFu, 2);
+                    DC_REMAP_STEP(lo >> 48, 3);
+                    DC_REMAP_STEP(hi & 0xFFFFu, 4);
+                    DC_REMAP_STEP((hi >> 16) & 0xFFFFu, 5);
+                    DC_REMAP_STEP((hi >> 32) & 0xFFFFu, 6);
+                    DC_REMAP_STEP(hi >> 48, 7);
+                    src_n += 8u;
+                    i += 8u;
+                } else {
+                    const u32 end8 = i + 8u;
+                    for (; i < end8; i++) {
+                        u16 raw16;
+                        memcpy(&raw16, run + (size_t)i * 2u, 2);
+                        const u32 vid = (u32)__builtin_bswap16(raw16);
+                        if (vid == restart_val) {
+                            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n))
+                                return -1;
+                            continue;
+                        }
+                        if (__builtin_expect(vid >= 16384u, 0)) {
+                            fb = b; fi = i; overflow = 1; break;
+                        }
+                        if (vid < min_vid) min_vid = vid;
+                        if (vid > max_vid) max_vid = vid;
+                        u32* __restrict__ occ_p = occ + src_n++;
+                        DC_REMAP_STEP(vid, 0);
+                    }
+                    if (overflow) break;
+                }
+            }
+        }
+        if (overflow) break;
+        for (; i < bcount; i++) {
+            u16 raw16;
+            memcpy(&raw16, run + (size_t)i * 2u, 2);
+            const u32 vid = (u32)__builtin_bswap16(raw16);
+            if (restart_en && vid == restart_val) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n))
+                    return -1;
+                continue;
+            }
+            if (__builtin_expect(vid >= 16384u, 0)) {
+                fb = b; fi = i; overflow = 1; break;
+            }
+            if (vid < min_vid) min_vid = vid;
+            if (vid > max_vid) max_vid = vid;
+            u32* __restrict__ occ_p = occ + src_n++;
+            DC_REMAP_STEP(vid, 0);
+        }
+        if (overflow) break;
+    }
+    if (used_simd && !overflow) {
+        const u64 mn_lo = (u64)_mm_cvtsi128_si64(vmin_v);
+        const u64 mn_hi = (u64)_mm_extract_epi64(vmin_v, 1);
+        const u64 mx_lo = (u64)_mm_cvtsi128_si64(vmax_v);
+        const u64 mx_hi = (u64)_mm_extract_epi64(vmax_v, 1);
+        for (int k = 0; k < 4; k++) {
+            u32 a = (u32)((mn_lo >> (k * 16)) & 0xFFFFu);
+            u32 c = (u32)((mn_hi >> (k * 16)) & 0xFFFFu);
+            u32 d = (u32)((mx_lo >> (k * 16)) & 0xFFFFu);
+            u32 e = (u32)((mx_hi >> (k * 16)) & 0xFFFFu);
+            if (a < min_vid) min_vid = a;
+            if (c < min_vid) min_vid = c;
+            if (d > max_vid) max_vid = d;
+            if (e > max_vid) max_vid = e;
+        }
+    }
+#else
+    for (u32 b = 0; b < n_idx; b++) {
+        const u8* run = runs[b];
+        const u32 bcount = bcounts[b];
+        for (u32 i = 0; i < bcount; i++) {
+            u16 raw16;
+            memcpy(&raw16, run + (size_t)i * 2u, 2);
+#if defined(__GNUC__) || defined(__clang__)
+            const u32 vid = (u32)__builtin_bswap16(raw16);
+#else
+            const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
+#endif
+            if (restart_en && vid == restart_val) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n))
+                    return -1;
+                continue;
+            }
+            if (__builtin_expect(vid >= 16384u, 0)) {
+                fb = b; fi = i; overflow = 1; break;
+            }
+            if (vid < min_vid) min_vid = vid;
+            if (vid > max_vid) max_vid = vid;
+            u32* __restrict__ occ_p = occ + src_n++;
+            DC_REMAP_STEP(vid, 0);
+        }
+        if (overflow) break;
+    }
+#endif
+#undef DC_REMAP_STEP
+    *out_src_n = src_n;
+    *out_unique = unique;
+    *out_min_vid = min_vid;
+    *out_max_vid = max_vid;
+    *out_fb = fb;
+    *out_fi = fi;
+    return overflow;
+}
+
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
 {
     if (dc.n_immediate) {
@@ -3293,10 +3548,12 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             const u32 restart_val = rsx_dsp_restart_index(&g.rsx);
             const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
             const u8* runs[64];
+            u32 bcounts[64];
             u32 total_count = 0;
             int all_ok = 1;
             for (u32 b = 0; b < dc.n_idx; b++) {
                 const u32 bfirst = dc.idx[b].first, bcount = dc.idx[b].count;
+                bcounts[b] = bcount;
                 if (!bcount) { runs[b] = NULL; continue; }
                 const u64 start = (u64)ia.offset + (u64)bfirst * 2u;
                 const u64 bytes = (u64)bcount * 2u;
@@ -3328,244 +3585,16 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                     s_u16_cur = 1u;
                 }
                 const u32 gen_hi = s_u16_cur << 16;
-                const u64 base_hi = (u64)base_index << 32;
                 u32* occ = dc.ref_remap.occurrence_to_unique;
                 rsx_vertex_ref* refs = dc.refs;
                 u32 src_n = 0, unique = 0;
                 u32 min_vid = 0xFFFFFFFFu, max_vid = 0;
                 u32 fb = 0, fi = 0;
-                int overflow = 0;
-                if (!restart_en) {
-#if defined(__SSE4_1__)
-                    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
-                    const __m128i hi_mask = _mm_set1_epi16((short)0xC000);
-                    __m128i vmin_v = _mm_set1_epi16((short)0xFFFF);
-                    __m128i vmax_v = _mm_setzero_si128();
-                    int used_simd = 0;
-#define DC_REMAP_ONE(V) do {                                            \
-    const u32 _vid = (u32)(V);                                          \
-    const u32 _ent = s_u16_map[_vid];                                   \
-    const u32 _is_new = ((_ent & 0xFFFF0000u) != gen_hi);               \
-    const u32 _idx = _is_new ? unique : (_ent & 0xFFFFu);               \
-    const u64 _ref64 = base_hi | (u64)_vid;                             \
-    memcpy(&refs[unique], &_ref64, 8);                                  \
-    s_u16_map[_vid] = gen_hi | _idx;                                    \
-    occ[src_n++] = _idx;                                                \
-    unique += _is_new;                                                  \
-} while (0)
-                    for (u32 b = 0; b < dc.n_idx; b++) {
-                        const u8* run = runs[b];
-                        const u32 bcount = dc.idx[b].count;
-                        u32 i = 0;
-                        for (; i + 8u <= bcount; i += 8u) {
-                            __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(run + (size_t)i * 2u)), bswap16);
-                            if (__builtin_expect(!_mm_testz_si128(v, hi_mask), 0))
-                                break;
-                            vmin_v = _mm_min_epu16(vmin_v, v);
-                            vmax_v = _mm_max_epu16(vmax_v, v);
-                            used_simd = 1;
-                            const u64 lo = (u64)_mm_cvtsi128_si64(v);
-                            const u64 hi = (u64)_mm_extract_epi64(v, 1);
-                            DC_REMAP_ONE(lo & 0xFFFFu);
-                            DC_REMAP_ONE((lo >> 16) & 0xFFFFu);
-                            DC_REMAP_ONE((lo >> 32) & 0xFFFFu);
-                            DC_REMAP_ONE(lo >> 48);
-                            DC_REMAP_ONE(hi & 0xFFFFu);
-                            DC_REMAP_ONE((hi >> 16) & 0xFFFFu);
-                            DC_REMAP_ONE((hi >> 32) & 0xFFFFu);
-                            DC_REMAP_ONE(hi >> 48);
-                        }
-                        for (; i < bcount; i++) {
-                            u16 raw16;
-                            memcpy(&raw16, run + (size_t)i * 2u, 2);
-                            const u32 vid = (u32)__builtin_bswap16(raw16);
-                            if (__builtin_expect(vid >= 16384u, 0)) {
-                                fb = b; fi = i; overflow = 1; break;
-                            }
-                            if (vid < min_vid) min_vid = vid;
-                            if (vid > max_vid) max_vid = vid;
-                            DC_REMAP_ONE(vid);
-                        }
-                        if (overflow) break;
-                    }
-                    if (used_simd && !overflow) {
-                        const u64 mn_lo = (u64)_mm_cvtsi128_si64(vmin_v);
-                        const u64 mn_hi = (u64)_mm_extract_epi64(vmin_v, 1);
-                        const u64 mx_lo = (u64)_mm_cvtsi128_si64(vmax_v);
-                        const u64 mx_hi = (u64)_mm_extract_epi64(vmax_v, 1);
-                        for (int k = 0; k < 4; k++) {
-                            u32 a = (u32)((mn_lo >> (k * 16)) & 0xFFFFu);
-                            u32 c = (u32)((mn_hi >> (k * 16)) & 0xFFFFu);
-                            u32 d = (u32)((mx_lo >> (k * 16)) & 0xFFFFu);
-                            u32 e = (u32)((mx_hi >> (k * 16)) & 0xFFFFu);
-                            if (a < min_vid) min_vid = a;
-                            if (c < min_vid) min_vid = c;
-                            if (d > max_vid) max_vid = d;
-                            if (e > max_vid) max_vid = e;
-                        }
-                    }
-#else
-                    for (u32 b = 0; b < dc.n_idx; b++) {
-                        const u8* run = runs[b];
-                        const u32 bcount = dc.idx[b].count;
-                        for (u32 i = 0; i < bcount; i++) {
-                            u16 raw16;
-                            memcpy(&raw16, run + (size_t)i * 2u, 2);
-#if defined(__GNUC__) || defined(__clang__)
-                            const u32 vid = (u32)__builtin_bswap16(raw16);
-#else
-                            const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
-#endif
-                            if (__builtin_expect(vid >= 16384u, 0)) {
-                                fb = b; fi = i; overflow = 1; break;
-                            }
-                            const u32 ent = s_u16_map[vid];
-                            const u32 is_new = ((ent & 0xFFFF0000u) != gen_hi);
-                            const u32 idx = is_new ? unique : (ent & 0xFFFFu);
-                            const u64 ref64 = base_hi | (u64)vid;
-                            memcpy(&refs[unique], &ref64, 8);
-                            s_u16_map[vid] = gen_hi | idx;
-                            if (vid < min_vid) min_vid = vid;
-                            if (vid > max_vid) max_vid = vid;
-                            occ[src_n++] = idx;
-                            unique += is_new;
-                        }
-                        if (overflow) break;
-                    }
-#endif
-                } else {
-#if defined(__SSE4_1__)
-                    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
-                    const __m128i hi_mask = _mm_set1_epi16((short)0xC000);
-                    const int rv_in_low = (restart_val < 16384u);
-                    const __m128i v_rv = _mm_set1_epi16((short)(u16)restart_val);
-                    __m128i vmin_v = _mm_set1_epi16((short)0xFFFF);
-                    __m128i vmax_v = _mm_setzero_si128();
-                    int used_simd = 0;
-                    for (u32 b = 0; b < dc.n_idx; b++) {
-                        const u8* run = runs[b];
-                        const u32 bcount = dc.idx[b].count;
-                        u32 i = 0;
-                        for (; i + 8u <= bcount; ) {
-                            __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(run + (size_t)i * 2u)), bswap16);
-                            /* If all 8 indices < 16384 (and != restart_val), process the whole 8-pack fast. */
-                            int ok8 = _mm_testz_si128(v, hi_mask);
-                            if (ok8 && rv_in_low)
-                                ok8 = _mm_movemask_epi8(_mm_cmpeq_epi16(v, v_rv)) == 0;
-                            if (__builtin_expect(ok8, 1)) {
-                                vmin_v = _mm_min_epu16(vmin_v, v);
-                                vmax_v = _mm_max_epu16(vmax_v, v);
-                                used_simd = 1;
-                                const u64 lo = (u64)_mm_cvtsi128_si64(v);
-                                const u64 hi = (u64)_mm_extract_epi64(v, 1);
-                                DC_REMAP_ONE(lo & 0xFFFFu);
-                                DC_REMAP_ONE((lo >> 16) & 0xFFFFu);
-                                DC_REMAP_ONE((lo >> 32) & 0xFFFFu);
-                                DC_REMAP_ONE(lo >> 48);
-                                DC_REMAP_ONE(hi & 0xFFFFu);
-                                DC_REMAP_ONE((hi >> 16) & 0xFFFFu);
-                                DC_REMAP_ONE((hi >> 32) & 0xFFFFu);
-                                DC_REMAP_ONE(hi >> 48);
-                                i += 8u;
-                            } else {
-                                /* Scalar step across this 8-pack (handles restart cuts cleanly). */
-                                const u32 end8 = i + 8u;
-                                for (; i < end8; i++) {
-                                    u16 raw16;
-                                    memcpy(&raw16, run + (size_t)i * 2u, 2);
-                                    const u32 vid = (u32)__builtin_bswap16(raw16);
-                                    if (vid == restart_val) {
-                                        if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
-                                            dc.fetch_ok = 0;
-                                            return;
-                                        }
-                                        continue;
-                                    }
-                                    if (__builtin_expect(vid >= 16384u, 0)) {
-                                        fb = b; fi = i; overflow = 1; break;
-                                    }
-                                    if (vid < min_vid) min_vid = vid;
-                                    if (vid > max_vid) max_vid = vid;
-                                    DC_REMAP_ONE(vid);
-                                }
-                                if (overflow) break;
-                            }
-                        }
-                        if (overflow) break;
-                        for (; i < bcount; i++) {
-                            u16 raw16;
-                            memcpy(&raw16, run + (size_t)i * 2u, 2);
-                            const u32 vid = (u32)__builtin_bswap16(raw16);
-                            if (vid == restart_val) {
-                                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
-                                    dc.fetch_ok = 0;
-                                    return;
-                                }
-                                continue;
-                            }
-                            if (__builtin_expect(vid >= 16384u, 0)) {
-                                fb = b; fi = i; overflow = 1; break;
-                            }
-                            if (vid < min_vid) min_vid = vid;
-                            if (vid > max_vid) max_vid = vid;
-                            DC_REMAP_ONE(vid);
-                        }
-                        if (overflow) break;
-                    }
-                    if (used_simd && !overflow) {
-                        const u64 mn_lo = (u64)_mm_cvtsi128_si64(vmin_v);
-                        const u64 mn_hi = (u64)_mm_extract_epi64(vmin_v, 1);
-                        const u64 mx_lo = (u64)_mm_cvtsi128_si64(vmax_v);
-                        const u64 mx_hi = (u64)_mm_extract_epi64(vmax_v, 1);
-                        for (int k = 0; k < 4; k++) {
-                            u32 a = (u32)((mn_lo >> (k * 16)) & 0xFFFFu);
-                            u32 c = (u32)((mn_hi >> (k * 16)) & 0xFFFFu);
-                            u32 d = (u32)((mx_lo >> (k * 16)) & 0xFFFFu);
-                            u32 e = (u32)((mx_hi >> (k * 16)) & 0xFFFFu);
-                            if (a < min_vid) min_vid = a;
-                            if (c < min_vid) min_vid = c;
-                            if (d > max_vid) max_vid = d;
-                            if (e > max_vid) max_vid = e;
-                        }
-                    }
-#undef DC_REMAP_ONE
-#else
-                    for (u32 b = 0; b < dc.n_idx; b++) {
-                        const u8* run = runs[b];
-                        const u32 bcount = dc.idx[b].count;
-                        for (u32 i = 0; i < bcount; i++) {
-                            u16 raw16;
-                            memcpy(&raw16, run + (size_t)i * 2u, 2);
-#if defined(__GNUC__) || defined(__clang__)
-                            const u32 vid = (u32)__builtin_bswap16(raw16);
-#else
-                            const u32 vid = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
-#endif
-                            if (vid == restart_val) {
-                                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
-                                    dc.fetch_ok = 0;
-                                    return;
-                                }
-                                continue;
-                            }
-                            if (__builtin_expect(vid >= 16384u, 0)) {
-                                fb = b; fi = i; overflow = 1; break;
-                            }
-                            const u32 ent = s_u16_map[vid];
-                            const u32 is_new = ((ent & 0xFFFF0000u) != gen_hi);
-                            const u32 idx = is_new ? unique : (ent & 0xFFFFu);
-                            const u64 ref64 = base_hi | (u64)vid;
-                            memcpy(&refs[unique], &ref64, 8);
-                            s_u16_map[vid] = gen_hi | idx;
-                            if (vid < min_vid) min_vid = vid;
-                            if (vid > max_vid) max_vid = vid;
-                            occ[src_n++] = idx;
-                            unique += is_new;
-                        }
-                        if (overflow) break;
-                    }
-#endif
-                }
+                const int overflow = dc_remap_u16_fast(
+                    runs, bcounts, dc.n_idx, base_index, restart_en, restart_val,
+                    occ, refs, s_u16_map, gen_hi,
+                    &src_n, &unique, &min_vid, &max_vid, &fb, &fi);
+                if (overflow < 0) { dc.fetch_ok = 0; return; }
                 if (__builtin_expect(!overflow, 1)) {
                     dc.n_source_refs = src_n;
                     dc.n_refs = unique;
@@ -4524,12 +4553,12 @@ static void sink_end(void* user, const rsx_dispatch* r)
         if (topology == RSX_TOPOLOGY_UNSUPPORTED) return;
     }
 
-    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
-    const u32 n_targets = eng_current_target_set(targets);
-    if (!n_targets) return;
-    const u32 target = targets[0];
     rsx_dsp_surface sf;
     rsx_dsp_get_surface(&g.rsx, &sf);
+    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+    const u32 n_targets = eng_current_target_set_sf(&sf, targets);
+    if (!n_targets) return;
+    const u32 target = targets[0];
 
     /* An empty scissor (eng_scissor_rect: a written zero width or height, or
      * one wholly outside the target) draws nothing. The backend reads a zero
@@ -4577,13 +4606,14 @@ static void sink_end(void* user, const rsx_dispatch* r)
     int pipeline_is_fixed = 1;
     u32 tex_used = 0;
     u64 fp_hash = 0;
+    u32 vtex_req = 0;
     const u64 tp2 = prof ? eng_prof_now_ns() : 0;
     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
     const u32 pipeline = eng_pipeline_get(&layout, &rs,
                                           eng_surface_format(sf.color_format),
                                           n_targets, &g.surfaces[target],
                                           &pipeline_is_fixed, &tex_used,
-                                          &fp_hash);
+                                          &fp_hash, &vtex_req);
     const u64 tp3 = prof ? eng_prof_now_ns() : 0;
     if (prof) s_eng_prof.pipe_ns += tp3 - tp2;
     if (!pipeline) return;
@@ -4605,7 +4635,6 @@ static void sink_end(void* user, const rsx_dispatch* r)
         memset(&samplers[s_dbz.unit - 1u], 0, sizeof samplers[0]);
         tex_mask |= dbz_bit;
     }
-    const u32 vtex_req = eng_vtex_mask();
     const u32 vtex_mask = vtex_req ? sink_bind_vertex_textures(vtex_req, vtextures, vsamplers) : 0u;
     const u64 tp4 = prof ? eng_prof_now_ns() : 0;
     if (prof) s_eng_prof.tex_ns += tp4 - tp3;
@@ -4650,17 +4679,25 @@ static void sink_end(void* user, const rsx_dispatch* r)
         xf[6] = vp.translate[2];
     }
     int vp_cb_changed = !g.vp_cb_bound;
+    u32 vp_patch_lo = ENG_VP_CB_BYTES, vp_patch_hi = 0u;
     if (g.vp_const_lo < g.vp_const_hi) {
-        memcpy(g.vp_cb + (size_t)g.vp_const_lo * 16u,
-               g.rsx.constants[g.vp_const_lo],
-               (size_t)(g.vp_const_hi - g.vp_const_lo) * 16u);
+        const u32 off = g.vp_const_lo * 16u;
+        const u32 len = (g.vp_const_hi - g.vp_const_lo) * 16u;
+        if (memcmp(g.vp_cb + off, g.rsx.constants[g.vp_const_lo], len) != 0) {
+            memcpy(g.vp_cb + off, g.rsx.constants[g.vp_const_lo], len);
+            vp_cb_changed = 1;
+            if (off < vp_patch_lo) vp_patch_lo = off;
+            if (off + len > vp_patch_hi) vp_patch_hi = off + len;
+        }
         g.vp_const_lo = RSX_DSP_NUM_CONSTANTS;
         g.vp_const_hi = 0u;
-        vp_cb_changed = 1;
     }
     if (memcmp(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf) != 0) {
-        memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
+        const u32 off = RSX_DSP_NUM_CONSTANTS * 16u;
+        memcpy(g.vp_cb + off, xf, sizeof xf);
         vp_cb_changed = 1;
+        if (off < vp_patch_lo) vp_patch_lo = off;
+        if (off + (u32)sizeof xf > vp_patch_hi) vp_patch_hi = off + (u32)sizeof xf;
     }
     {
         float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
@@ -4670,9 +4707,12 @@ static void sink_end(void* user, const rsx_dispatch* r)
             ps[0] *= pscale;
             ps[2] *= pscale;
         }
-        if (memcmp(g.vp_cb + (RSX_DSP_NUM_CONSTANTS + 2) * 16u, ps, sizeof ps) != 0) {
-            memcpy(g.vp_cb + (RSX_DSP_NUM_CONSTANTS + 2) * 16u, ps, sizeof ps);
+        const u32 off = (RSX_DSP_NUM_CONSTANTS + 2u) * 16u;
+        if (memcmp(g.vp_cb + off, ps, sizeof ps) != 0) {
+            memcpy(g.vp_cb + off, ps, sizeof ps);
             vp_cb_changed = 1;
+            if (off < vp_patch_lo) vp_patch_lo = off;
+            if (off + (u32)sizeof ps > vp_patch_hi) vp_patch_hi = off + (u32)sizeof ps;
         }
     }
 
@@ -4720,8 +4760,15 @@ static void sink_end(void* user, const rsx_dispatch* r)
     g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
     g.be->bind_pipeline(g.be->user, pipeline);
     if (vp_cb_changed) {
-        g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
-        g.vp_cb_bound = 1;
+        if (g.vp_cb_bound && g.be->bind_vs_constants_patch && vp_patch_lo < vp_patch_hi) {
+            g.be->bind_vs_constants_patch(g.be->user, vp_patch_lo,
+                                          g.vp_cb + vp_patch_lo,
+                                          vp_patch_hi - vp_patch_lo,
+                                          ENG_VP_CB_BYTES);
+        } else {
+            g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
+            g.vp_cb_bound = 1;
+        }
     }
     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
