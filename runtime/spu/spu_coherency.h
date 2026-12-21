@@ -73,6 +73,7 @@ int spu_coh_is_reserved(uint32_t addr);
  * either way, PUTLLUC). Off, all three are no-ops. */
 int  spu_coh_live_enabled(void);
 void spu_coh_live_end(spu_context* ctx);
+int  spu_coh_live_end_fenced(spu_context* ctx);
 extern unsigned long g_spu_coh_live_skips;   /* notifies that skipped the walk */
 
 /* A store by the PPU landed on `ea`'s line. Raise SPU_EVENT_LR on every SPU
@@ -82,6 +83,7 @@ extern unsigned long g_spu_coh_live_skips;   /* notifies that skipped the walk *
  * Expects the lock-line lock held, so that the store this is reporting and the
  * reservation state it clears are seen by an SPU's PUTLLC as one transaction. */
 void spu_coh_notify_write(uint32_t ea);
+void spu_coh_notify_write_fenced(uint32_t ea);
 /* Combined single-line coherent store: acquires ea's lock-line stripe, writes
  * n bytes (1..8, within one 128-byte line) to dst, notifies SPU/PPU holders,
  * and releases the stripe in one call. */

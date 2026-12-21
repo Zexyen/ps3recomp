@@ -2852,6 +2852,7 @@ static void vk_eng_release(void* user, u32 handle)
     }
     vk_destroy_image(&s_eobj[handle].im);      /* idle: submissions are waited on */
     memset(&s_eobj[handle], 0, sizeof s_eobj[handle]);
+    /* Invalidate 1-entry bound-texture cache in case a bound handle is freed/reused. */
 }
 
 /* The engine releases each object through the call for its kind: colour
@@ -2861,6 +2862,8 @@ static void vk_eng_release(void* user, u32 handle)
  * naming an object of another kind can only be a stale handle, and freeing
  * it would destroy the live object that now owns the slot. It is refused and
  * reported instead. Free slots pass through: vk_eng_release ignores them. */
+static u64 s_eng_tex_gen = 1;
+
 static int vk_eng_release_kind_ok(u32 handle, int want_color, int want_depth)
 {
     if (!handle || handle >= VK_ENG_MAX_OBJ) return 1;
@@ -2879,15 +2882,15 @@ static int vk_eng_release_kind_ok(u32 handle, int want_color, int want_depth)
 }
 static void vk_eng_texture_release(void* user, u32 handle)
 {
-    if (vk_eng_release_kind_ok(handle, 0, 0)) vk_eng_release(user, handle);
+    if (vk_eng_release_kind_ok(handle, 0, 0)) { vk_eng_release(user, handle); s_eng_tex_gen++; }
 }
 static void vk_eng_color_target_release(void* user, u32 handle)
 {
-    if (vk_eng_release_kind_ok(handle, 1, 0)) vk_eng_release(user, handle);
+    if (vk_eng_release_kind_ok(handle, 1, 0)) { vk_eng_release(user, handle); s_eng_tex_gen++; }
 }
 static void vk_eng_depth_target_release(void* user, u32 handle)
 {
-    if (vk_eng_release_kind_ok(handle, 0, 1)) vk_eng_release(user, handle);
+    if (vk_eng_release_kind_ok(handle, 0, 1)) { vk_eng_release(user, handle); s_eng_tex_gen++; }
 }
 
 static void vk_eng_snapshot_pool_drain(void);
@@ -4301,12 +4304,22 @@ static void vk_eng_bind_textures(void* user, const u32* textures,
                                  const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
+    int changed = (mask != s_e2.tex_mask);
+    u32 active = mask | s_e2.tex_mask;
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+        if (!((active >> u) & 1u)) continue;
         const int on = (mask >> u) & 1u;
-        s_e2.tex[u] = on ? textures[u] : 0;
-        if (on && samplers) s_e2.samp[u] = samplers[u];
+        const u32 nh = on ? textures[u] : 0;
+        if (s_e2.tex[u] != nh) { s_e2.tex[u] = nh; changed = 1; }
+        if (on && samplers) {
+            if (memcmp(&s_e2.samp[u], &samplers[u], sizeof(s_e2.samp[u])) != 0) {
+                s_e2.samp[u] = samplers[u];
+                changed = 1;
+            }
+        }
     }
     s_e2.tex_mask = mask;
+    if (changed) s_eng_tex_gen++;
 }
 static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
                                         const rsx_be_sampler_desc* samplers, u32 mask)
@@ -4520,7 +4533,7 @@ static VkImageView vk_eng_dummy_2d_view(void)
 #define VK_EB_UB_BYTES      (12u << 20)
 #define VK_EB_SB_BYTES      (24u << 20)   /* texture upload staging */
 #define VK_EB_MAX_SETS      8192u
-#define VK_EB_DCACHE_SIZE   256u
+#define VK_EB_DCACHE_SIZE   1024u
 #define VK_EB_MAX_DEF_SNAPS 64u
 #define VK_EB_MAX_DEF_VIEWS 128u
 #define VK_EB_MAX_DEF_FBS   64u
@@ -4542,6 +4555,9 @@ typedef struct {
     VkDeviceSize     vb_head, ib_head, ub_head, sb_head;
     VkDescriptorPool pool;
     u32              sets;
+    u64              last_tex_gen;
+    u32              last_cube_mask;
+    VkDescriptorSet  last_tex_set;
     u8               dcache_valid[VK_EB_DCACHE_SIZE];
     vk_eb_dcache_entry dcache[VK_EB_DCACHE_SIZE];
     struct { vk_image im; VkFormat fmt; u32 w, h; VkFramebuffer dac_fb; } def_snaps[VK_EB_MAX_DEF_SNAPS];
@@ -4606,6 +4622,7 @@ static void vk_eb_reclaim_slot(u32 idx)
     }
     sl->vb_head = sl->ib_head = sl->ub_head = sl->sb_head = 0;
     if (sl->sets) { pvkResetDescriptorPool(s_vk.device, sl->pool, 0); sl->sets = 0; }
+    sl->last_tex_set = VK_NULL_HANDLE;
     memset(sl->dcache_valid, 0, sizeof sl->dcache_valid);
     vk_dac_reset_slot(idx);
 
@@ -5390,9 +5407,8 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         VkImageView views[RSX_MAX_TEXTURES];
         VkSampler   samps[RSX_MAX_TEXTURES];
         u64 dhash = 0;
+        int resolved = 0;
         if (prof) pt0 = vk_prof_now_ns();
-        vk_eng_resolve_tex_bindings(P, views, samps, &dhash);
-        const u32 dslot = (u32)dhash & (VK_EB_DCACHE_SIZE - 1u);
         /* Slices of the active slot's rings and a cached (or fresh) descriptor
          * set from its pool; a full slot flushes asynchronously to the other. */
         for (int tries = 0; tries < 2; tries++) {
@@ -5406,31 +5422,49 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
             const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs :
                 (reuse_ps ? s_eb.last_ups : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align));
             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1) {
-                vk_eb_dcache_entry* ce = &sl->dcache[dslot];
-                if (sl->dcache_valid[dslot] &&
-                    ce->hash == dhash && ce->cube_mask == P->cube_mask && ce->tex_mask == s_e2.tex_mask &&
-                    memcmp(ce->views, views, sizeof views) == 0 &&
-                    memcmp(ce->samps, samps, sizeof samps) == 0) {
-                    set = ce->set;
+                if (sl->last_tex_set != VK_NULL_HANDLE &&
+                    sl->last_tex_gen == s_eng_tex_gen &&
+                    sl->last_cube_mask == P->cube_mask) {
+                    set = sl->last_tex_set;
                     if (prof) s_vk_prof.dcache_hits++;
-                } else if (sl->sets < VK_EB_MAX_SETS) {
-                    VkDescriptorSetLayout lay = P->cube_mask ? s_e2.split_layout : s_g.set_layout;
-                    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                                        .descriptorPool = sl->pool, .descriptorSetCount = 1,
-                                                        .pSetLayouts = &lay };
-                    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) == VK_SUCCESS) {
-                        sl->sets++;
-                        if (!vk_eng_write_descriptors_to(P, set, sl->ub.buf, views, samps)) return;
-                        ce->hash = dhash;
-                        ce->cube_mask = P->cube_mask;
-                        ce->tex_mask = s_e2.tex_mask;
-                        memcpy(ce->views, views, sizeof views);
-                        memcpy(ce->samps, samps, sizeof samps);
-                        ce->set = set;
-                        sl->dcache_valid[dslot] = 1;
-                        if (prof) s_vk_prof.dcache_miss++;
-                    } else {
-                        set = VK_NULL_HANDLE;
+                } else {
+                    if (!resolved) {
+                        vk_eng_resolve_tex_bindings(P, views, samps, &dhash);
+                        resolved = 1;
+                    }
+                    const u32 dslot = (u32)dhash & (VK_EB_DCACHE_SIZE - 1u);
+                    vk_eb_dcache_entry* ce = &sl->dcache[dslot];
+                    if (sl->dcache_valid[dslot] &&
+                        ce->hash == dhash && ce->cube_mask == P->cube_mask && ce->tex_mask == s_e2.tex_mask &&
+                        memcmp(ce->views, views, sizeof views) == 0 &&
+                        memcmp(ce->samps, samps, sizeof samps) == 0) {
+                        set = ce->set;
+                        sl->last_tex_gen = s_eng_tex_gen;
+                        sl->last_cube_mask = P->cube_mask;
+                        sl->last_tex_set = set;
+                        if (prof) s_vk_prof.dcache_hits++;
+                    } else if (sl->sets < VK_EB_MAX_SETS) {
+                        VkDescriptorSetLayout lay = P->cube_mask ? s_e2.split_layout : s_g.set_layout;
+                        VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                            .descriptorPool = sl->pool, .descriptorSetCount = 1,
+                                                            .pSetLayouts = &lay };
+                        if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) == VK_SUCCESS) {
+                            sl->sets++;
+                            if (!vk_eng_write_descriptors_to(P, set, sl->ub.buf, views, samps)) return;
+                            ce->hash = dhash;
+                            ce->cube_mask = P->cube_mask;
+                            ce->tex_mask = s_e2.tex_mask;
+                            memcpy(ce->views, views, sizeof views);
+                            memcpy(ce->samps, samps, sizeof samps);
+                            ce->set = set;
+                            sl->dcache_valid[dslot] = 1;
+                            sl->last_tex_gen = s_eng_tex_gen;
+                            sl->last_cube_mask = P->cube_mask;
+                            sl->last_tex_set = set;
+                            if (prof) s_vk_prof.dcache_miss++;
+                        } else {
+                            set = VK_NULL_HANDLE;
+                        }
                     }
                 }
                 if (set) {

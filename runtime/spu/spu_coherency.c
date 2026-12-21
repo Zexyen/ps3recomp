@@ -85,7 +85,7 @@ void spu_lockline_unlock_ea(uint32_t ea) { (void)ea; spu_lockline_unlock(); }
  * libc PLT calls and preserving 20 us bounded spin + OS sleep when preempted.
  * Global spu_lockline_lock() acquires all stripes in ascending order (0..N-1).
  * States: 0 = unlocked, 1 = locked (no waiters), 2 = locked (contended/waiters). */
-#define SPU_LOCKLINE_STRIPES 64u
+#define SPU_LOCKLINE_STRIPES 256u
 typedef struct {
     uint32_t state;
     uint8_t  pad[60];
@@ -94,7 +94,7 @@ static spu_ll_stripe g_lockline_stripes[SPU_LOCKLINE_STRIPES];
 
 static inline uint32_t spu_lockline_stripe_idx(uint32_t ea)
 {
-    return ((ea >> SPU_COH_LINE_SHIFT) ^ (ea >> (SPU_COH_LINE_SHIFT + 6u))) &
+    return ((ea >> SPU_COH_LINE_SHIFT) ^ (ea >> (SPU_COH_LINE_SHIFT + 8u))) &
            (SPU_LOCKLINE_STRIPES - 1u);
 }
 static inline uint64_t spu_lockline_now_ns(void)
@@ -117,9 +117,8 @@ static inline int spu_lockline_try_one(uint32_t* st)
     return __atomic_compare_exchange_n(st, &expected, 1u, 0,
                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
-static inline void spu_lockline_lock_one(uint32_t* st)
+static __attribute__((noinline, cold)) void spu_lockline_lock_slow(uint32_t* st)
 {
-    if (__builtin_expect(spu_lockline_try_one(st), 1)) return;
     /* Polite TTAS spin: read-only while locked so we never pull the cache line
      * into Modified state while the owner is finishing a ~40 ns copy. */
     for (unsigned backoff = 8; backoff <= 64u; backoff *= 2u) {
@@ -153,6 +152,11 @@ static inline void spu_lockline_lock_one(uint32_t* st)
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return;
     }
+}
+static inline void spu_lockline_lock_one(uint32_t* st)
+{
+    if (__builtin_expect(spu_lockline_try_one(st), 1)) return;
+    spu_lockline_lock_slow(st);
 }
 static inline void spu_lockline_unlock_one(uint32_t* st)
 {
@@ -346,6 +350,17 @@ void spu_coh_live_end(spu_context* c)
     if (!c || !c->coh_live_counted) return;
     c->coh_live_counted = 0;
     __atomic_fetch_sub(spu_coh_live_slot(c->coh_live_line), 1u, __ATOMIC_RELEASE);
+}
+
+/* Drop live-holder count with seq_cst so the caller can skip a second
+ * Store-Load fence before spu_coh_notify_write_fenced(). Returns 1 if a
+ * seq_cst atomic RMW ran, 0 if the context was not counted. */
+int spu_coh_live_end_fenced(spu_context* c)
+{
+    if (!c || !c->coh_live_counted) return 0;
+    c->coh_live_counted = 0;
+    __atomic_fetch_sub(spu_coh_live_slot(c->coh_live_line), 1u, __ATOMIC_SEQ_CST);
+    return 1;
 }
 
 /* Owner thread, at a GETLLAR, before the line is read. Returns 1 if a seq_cst
@@ -600,13 +615,8 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
     return 1;
 }
 
-void spu_coh_notify_write_except(uint32_t ea, const void* self)
+static __attribute__((noinline)) void spu_coh_notify_walk(uint32_t line, const void* self)
 {
-    uint32_t line = ea & ~127u;
-    spu_coh_writer_fence();
-    spu_coh_break_ppu_fenced(ea);
-    spu_coh_wake_watches(line);
-    if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
     for (unsigned i = 0; i < s_coh_n; i++) {
         spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
@@ -615,43 +625,45 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
         if (spu_coh_holds(c, line)) {
             SPU_EVENT_SET(c, SPU_EVENT_LR);
             __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
+            if (!self) {
+                static int s_w = -1;
+                if (__builtin_expect(s_w < 0, 0)) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+                if (__builtin_expect(s_w != 0, 0)) {
+                    static unsigned long long n;
+                    if ((++n % 200000) == 1)
+                        fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
+                                n, line, c->image_id, (void*)c);
+                }
+            }
             __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);
             spu_ch_wake(c);
         }
     }
 }
 
-void spu_coh_notify_write(uint32_t ea)
+void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
     spu_coh_writer_fence();
     spu_coh_break_ppu_fenced(ea);
     spu_coh_wake_watches(line);
-    if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
-    for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
-    for (unsigned i = 0; i < s_coh_n; i++) {
-        spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
-        spu_context* c = s_coh_ctxs[i];
-        if (!c) continue;
-        if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);   /* reservation lost, PUTLLC must fail */
-            /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
-             * always fails for "no reservation" is useless without knowing who
-             * took it away -- a peer SPU, or the PPU committing to the line. */
-            { static int s_w = -1;
-              if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-              if (s_w) { static unsigned long long n;
-                  if ((++n % 200000) == 1)
-                      fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
-                              n, line, c->image_id, (void*)c); } }
-            __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);
-            /* The event_status store has to be visible before the wake. The
-             * waiter re-polls its predicate on a timeout as well, so a
-             * straggling store costs latency and not the wakeup itself. */
-            spu_ch_wake(c);
-        }
-    }
+    if (__builtin_expect(spu_coh_live_idle(line), 1)) return;   /* no SPU can hold this line now */
+    spu_coh_notify_walk(line, self);
+}
+
+void spu_coh_notify_write_fenced(uint32_t ea)
+{
+    uint32_t line = ea & ~127u;
+    spu_coh_break_ppu_fenced(ea);
+    spu_coh_wake_watches(line);
+    if (__builtin_expect(spu_coh_live_idle(line), 1)) return;   /* no SPU can hold this line now */
+    spu_coh_notify_walk(line, NULL);
+}
+
+void spu_coh_notify_write(uint32_t ea)
+{
+    spu_coh_writer_fence();
+    spu_coh_notify_write_fenced(ea);
 }
 
 void spu_coh_store_notify(uint32_t ea, uint8_t* dst, const void* src, size_t n)

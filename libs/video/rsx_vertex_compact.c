@@ -75,7 +75,8 @@ static int rsx_has_avx2_fma(void)
 }
 /* 256-bit AVX2+FMA UNORM8x4: computes b * inv255 + b * rem255 (hi/lo split of
  * 1/255), verified bit-exact to IEEE-754 (float)b / 255.0f for all 256 byte
- * values 0..255 while replacing vdivps with full-rate vmulps+vfmadd231ps. */
+ * values 0..255 while replacing vdivps with full-rate vmulps+vfmadd231ps.
+ * Unrolled 4 vertices per iteration to overlap gathered source loads. */
 __attribute__((target("avx2,fma")))
 static void rsx_fetch_unorm8_4_avx2_fma(
     const u8* base, u32 first, u32 fstride,
@@ -86,25 +87,163 @@ static void rsx_fetch_unorm8_4_avx2_fma(
     const float rem255_f = (float)((1.0 / 255.0) - (double)inv255_f); /* 0xAF7EFEFF */
     const __m256 v_inv = _mm256_set1_ps(inv255_f);
     const __m256 v_rem = _mm256_set1_ps(rem255_f);
+    const u64 fstr = fstride;
+    const size_t str = stride;
     u32 i = 0;
-    for (; i + 2u <= count; i += 2u, dst += (size_t)stride * 2u) {
+    for (; i + 4u <= count; i += 4u, dst += str * 4u) {
+        const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+        const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+        const u32 el2 = (refs[i + 2u].vertex_id + refs[i + 2u].base_index) & 0x000FFFFFu;
+        const u32 el3 = (refs[i + 3u].vertex_id + refs[i + 3u].base_index) & 0x000FFFFFu;
+        u32 w0, w1, w2, w3;
+        memcpy(&w0, base + (u64)(el0 - first) * fstr, 4);
+        memcpy(&w1, base + (u64)(el1 - first) * fstr, 4);
+        memcpy(&w2, base + (u64)(el2 - first) * fstr, 4);
+        memcpy(&w3, base + (u64)(el3 - first) * fstr, 4);
+        const u64 pair0 = (u64)w0 | ((u64)w1 << 32);
+        const u64 pair1 = (u64)w2 | ((u64)w3 << 32);
+        __m256 f8_0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)pair0)));
+        __m256 f8_1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)pair1)));
+        __m256 r8_0 = _mm256_fmadd_ps(f8_0, v_inv, _mm256_mul_ps(f8_0, v_rem));
+        __m256 r8_1 = _mm256_fmadd_ps(f8_1, v_inv, _mm256_mul_ps(f8_1, v_rem));
+        _mm_storeu_ps((float*)(dst + str * 0u), _mm256_castps256_ps128(r8_0));
+        _mm_storeu_ps((float*)(dst + str * 1u), _mm256_extractf128_ps(r8_0, 1));
+        _mm_storeu_ps((float*)(dst + str * 2u), _mm256_castps256_ps128(r8_1));
+        _mm_storeu_ps((float*)(dst + str * 3u), _mm256_extractf128_ps(r8_1, 1));
+    }
+    for (; i + 2u <= count; i += 2u, dst += str * 2u) {
         const u32 el0 = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
         const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
         u32 w0, w1;
-        memcpy(&w0, base + (u64)(el0 - first) * fstride, 4);
-        memcpy(&w1, base + (u64)(el1 - first) * fstride, 4);
+        memcpy(&w0, base + (u64)(el0 - first) * fstr, 4);
+        memcpy(&w1, base + (u64)(el1 - first) * fstr, 4);
         const u64 pair = (u64)w0 | ((u64)w1 << 32);
         __m256 f8 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)pair)));
         __m256 r8 = _mm256_fmadd_ps(f8, v_inv, _mm256_mul_ps(f8, v_rem));
         _mm_storeu_ps((float*)dst, _mm256_castps256_ps128(r8));
-        _mm_storeu_ps((float*)(dst + stride), _mm256_extractf128_ps(r8, 1));
+        _mm_storeu_ps((float*)(dst + str), _mm256_extractf128_ps(r8, 1));
     }
     if (i < count) {
         const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
-        u32 w; memcpy(&w, base + (u64)(el - first) * fstride, 4);
+        u32 w; memcpy(&w, base + (u64)(el - first) * fstr, 4);
         __m128 f4 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)w)));
         __m128 r4 = _mm_fmadd_ps(f4, _mm256_castps256_ps128(v_inv),
                                  _mm_mul_ps(f4, _mm256_castps256_ps128(v_rem)));
+        _mm_storeu_ps((float*)dst, r4);
+    }
+}
+/* 256-bit AVX2+FMA SNORM16 (n=4 or n=2): s * inv32767 + s * rem32767 is
+ * verified bit-exact to (float)s / 32767.0f for all 65,536 int16 values. */
+__attribute__((target("avx2,fma")))
+static void rsx_fetch_snorm16_avx2_fma(
+    const u8* base, u32 first, u32 fstride,
+    const rsx_vertex_ref* refs, u32 count,
+    u8* dst, u32 stride, u32 n)
+{
+    const float inv32_f = 1.0f / 32767.0f;
+    const float rem32_f = (float)((1.0 / 32767.0) - (double)inv32_f);
+    const __m256 v_inv = _mm256_set1_ps(inv32_f);
+    const __m256 v_rem = _mm256_set1_ps(rem32_f);
+    const u64 fstr = fstride;
+    const size_t str = stride;
+    if (n == 4u) {
+        const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+        u32 i = 0;
+        for (; i + 2u <= count; i += 2u, dst += str * 2u) {
+            const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+            const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+            __m128i raw0 = _mm_loadl_epi64((const __m128i*)(base + (u64)(el0 - first) * fstr));
+            __m128i raw1 = _mm_loadl_epi64((const __m128i*)(base + (u64)(el1 - first) * fstr));
+            __m128i s8 = _mm_shuffle_epi8(_mm_unpacklo_epi64(raw0, raw1), bswap16);
+            __m256 f8 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(s8));
+            __m256 r8 = _mm256_fmadd_ps(f8, v_inv, _mm256_mul_ps(f8, v_rem));
+            _mm_storeu_ps((float*)dst, _mm256_castps256_ps128(r8));
+            _mm_storeu_ps((float*)(dst + str), _mm256_extractf128_ps(r8, 1));
+        }
+        if (i < count) {
+            const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+            __m128i s4 = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)(base + (u64)(el - first) * fstr)), bswap16);
+            __m128 f4 = _mm_cvtepi32_ps(_mm_cvtepi16_epi32(s4));
+            __m128 r4 = _mm_fmadd_ps(f4, _mm256_castps256_ps128(v_inv),
+                                     _mm_mul_ps(f4, _mm256_castps256_ps128(v_rem)));
+            _mm_storeu_ps((float*)dst, r4);
+        }
+    } else {
+        const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+        const __m128 zw_const = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        u32 i = 0;
+        for (; i + 4u <= count; i += 4u, dst += str * 4u) {
+            const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+            const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+            const u32 el2 = (refs[i + 2u].vertex_id + refs[i + 2u].base_index) & 0x000FFFFFu;
+            const u32 el3 = (refs[i + 3u].vertex_id + refs[i + 3u].base_index) & 0x000FFFFFu;
+            u32 w0, w1, w2, w3;
+            memcpy(&w0, base + (u64)(el0 - first) * fstr, 4);
+            memcpy(&w1, base + (u64)(el1 - first) * fstr, 4);
+            memcpy(&w2, base + (u64)(el2 - first) * fstr, 4);
+            memcpy(&w3, base + (u64)(el3 - first) * fstr, 4);
+            __m128i raw = _mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3);
+            __m128i s8 = _mm_shuffle_epi8(raw, bswap16);
+            __m256 f8 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(s8));
+            __m256 r8 = _mm256_fmadd_ps(f8, v_inv, _mm256_mul_ps(f8, v_rem));
+            __m128 lo = _mm256_castps256_ps128(r8);
+            __m128 hi = _mm256_extractf128_ps(r8, 1);
+            _mm_storeu_ps((float*)(dst + str * 0u), _mm_movelh_ps(lo, zw_const));
+            _mm_storeu_ps((float*)(dst + str * 1u), _mm_shuffle_ps(lo, zw_const, _MM_SHUFFLE(3, 2, 3, 2)));
+            _mm_storeu_ps((float*)(dst + str * 2u), _mm_movelh_ps(hi, zw_const));
+            _mm_storeu_ps((float*)(dst + str * 3u), _mm_shuffle_ps(hi, zw_const, _MM_SHUFFLE(3, 2, 3, 2)));
+        }
+        for (; i < count; i++, dst += str) {
+            const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+            u32 w; memcpy(&w, base + (u64)(el - first) * fstr, 4);
+            __m128i s = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)w), bswap16);
+            __m128 f = _mm_cvtepi32_ps(_mm_cvtepi16_epi32(s));
+            __m128 r = _mm_fmadd_ps(f, _mm256_castps256_ps128(v_inv),
+                                    _mm_mul_ps(f, _mm256_castps256_ps128(v_rem)));
+            _mm_storeu_ps((float*)dst, _mm_movelh_ps(r, zw_const));
+        }
+    }
+}
+/* AVX2+FMA CMP32 (11/11/10-bit signed normalized): exact FMA for 1/1023 & 1/511. */
+__attribute__((target("avx2,fma")))
+static void rsx_fetch_cmp32_avx2_fma(
+    const u8* base, u32 first, u32 fstride,
+    const rsx_vertex_ref* refs, u32 count,
+    u8* dst, u32 stride)
+{
+    const float i10 = 1.0f / 1023.0f, r10 = (float)((1.0 / 1023.0) - (double)i10);
+    const float i9  = 1.0f / 511.0f,  r9  = (float)((1.0 / 511.0)  - (double)i9);
+    const __m256 v_inv = _mm256_setr_ps(i10, i10, i9, 0.0f, i10, i10, i9, 0.0f);
+    const __m256 v_rem = _mm256_setr_ps(r10, r10, r9, 0.0f, r10, r10, r9, 0.0f);
+    const __m256 v_one = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    const u64 fstr = fstride;
+    const size_t str = stride;
+    u32 i = 0;
+    for (; i + 2u <= count; i += 2u, dst += str * 2u) {
+        const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+        const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+        u32 w0, w1;
+        memcpy(&w0, base + (u64)(el0 - first) * fstr, 4);
+        memcpy(&w1, base + (u64)(el1 - first) * fstr, 4);
+        w0 = __builtin_bswap32(w0);
+        w1 = __builtin_bswap32(w1);
+        __m256i iv = _mm256_setr_epi32(
+            ((s32)(w0 << 21)) >> 21, ((s32)(w0 << 10)) >> 21, ((s32)w0) >> 22, 0,
+            ((s32)(w1 << 21)) >> 21, ((s32)(w1 << 10)) >> 21, ((s32)w1) >> 22, 0);
+        __m256 f8 = _mm256_cvtepi32_ps(iv);
+        __m256 r8 = _mm256_add_ps(_mm256_fmadd_ps(f8, v_inv, _mm256_mul_ps(f8, v_rem)), v_one);
+        _mm_storeu_ps((float*)dst, _mm256_castps256_ps128(r8));
+        _mm_storeu_ps((float*)(dst + str), _mm256_extractf128_ps(r8, 1));
+    }
+    if (i < count) {
+        const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+        u32 w; memcpy(&w, base + (u64)(el - first) * fstr, 4);
+        w = __builtin_bswap32(w);
+        __m128i iv = _mm_setr_epi32(((s32)(w << 21)) >> 21, ((s32)(w << 10)) >> 21, ((s32)w) >> 22, 0);
+        __m128 f4 = _mm_cvtepi32_ps(iv);
+        __m128 r4 = _mm_add_ps(_mm_fmadd_ps(f4, _mm256_castps256_ps128(v_inv),
+                                            _mm_mul_ps(f4, _mm256_castps256_ps128(v_rem))),
+                               _mm256_castps256_ps128(v_one));
         _mm_storeu_ps((float*)dst, r4);
     }
 }
@@ -137,43 +276,86 @@ static void rsx_fetch_unorm8_4_avx2(
         _mm_storeu_ps((float*)dst, f);
     }
 }
-__attribute__((target("ssse3,sse4.1,avx,f16c")))
+__attribute__((target("ssse3,sse4.1,avx,avx2,f16c")))
 static void rsx_fetch_half_f16c(
     const u8* base, u32 first, u32 fstride,
     const rsx_vertex_ref* refs, u32 count,
     u8* dst, u32 stride, u32 n)
 {
-    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, -1,-1,-1,-1,-1,-1,-1,-1);
+    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+    const u64 fstr = fstride;
+    const size_t str = stride;
     if (n == 2u) {
-        for (u32 i = 0; i < count; i++, dst += stride) {
+        const __m128 zw_const = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        u32 i = 0;
+        for (; i + 4u <= count; i += 4u, dst += str * 4u) {
+            const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+            const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+            const u32 el2 = (refs[i + 2u].vertex_id + refs[i + 2u].base_index) & 0x000FFFFFu;
+            const u32 el3 = (refs[i + 3u].vertex_id + refs[i + 3u].base_index) & 0x000FFFFFu;
+            u32 w0, w1, w2, w3;
+            memcpy(&w0, base + (u64)(el0 - first) * fstr, 4);
+            memcpy(&w1, base + (u64)(el1 - first) * fstr, 4);
+            memcpy(&w2, base + (u64)(el2 - first) * fstr, 4);
+            memcpy(&w3, base + (u64)(el3 - first) * fstr, 4);
+            __m128i h8 = _mm_shuffle_epi8(_mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3), bswap16);
+            __m256 f8 = _mm256_cvtph_ps(h8);
+            __m128 lo = _mm256_castps256_ps128(f8);
+            __m128 hi = _mm256_extractf128_ps(f8, 1);
+            _mm_storeu_ps((float*)(dst + str * 0u), _mm_movelh_ps(lo, zw_const));
+            _mm_storeu_ps((float*)(dst + str * 1u), _mm_shuffle_ps(lo, zw_const, _MM_SHUFFLE(3, 2, 3, 2)));
+            _mm_storeu_ps((float*)(dst + str * 2u), _mm_movelh_ps(hi, zw_const));
+            _mm_storeu_ps((float*)(dst + str * 3u), _mm_shuffle_ps(hi, zw_const, _MM_SHUFFLE(3, 2, 3, 2)));
+        }
+        for (; i < count; i++, dst += str) {
             const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
-            const u8* src = base + (u64)(el - first) * fstride;
-            u32 w; memcpy(&w, src, 4);
+            u32 w; memcpy(&w, base + (u64)(el - first) * fstr, 4);
             __m128i h = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)w), bswap16);
-            __m128 f = _mm_cvtph_ps(h);
-            float* v = (float*)dst;
-            _mm_storel_pi((__m64*)v, f);
-            v[2] = 0.0f;
-            v[3] = 1.0f;
+            _mm_storeu_ps((float*)dst, _mm_movelh_ps(_mm_cvtph_ps(h), zw_const));
         }
     } else if (n == 3u) {
-        for (u32 i = 0; i < count; i++, dst += stride) {
+        const __m128i bswap3 = _mm_setr_epi8(1,0, 3,2, 5,4, -1,-1, 9,8, 11,10, 13,12, -1,-1);
+        const __m256 one_w = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        u32 i = 0;
+        for (; i + 2u <= count; i += 2u, dst += str * 2u) {
+            const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+            const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+            const u8* s0 = base + (u64)(el0 - first) * fstr;
+            const u8* s1 = base + (u64)(el1 - first) * fstr;
+            u32 a0, b0; u16 a1, b1;
+            memcpy(&a0, s0, 4); memcpy(&a1, s0 + 4, 2);
+            memcpy(&b0, s1, 4); memcpy(&b1, s1 + 4, 2);
+            u64 q0 = (u64)a0 | ((u64)a1 << 32);
+            u64 q1 = (u64)b0 | ((u64)b1 << 32);
+            __m128i h8 = _mm_shuffle_epi8(_mm_set_epi64x((long long)q1, (long long)q0), bswap3);
+            __m256 f8 = _mm256_or_ps(_mm256_cvtph_ps(h8), one_w);
+            _mm_storeu_ps((float*)dst, _mm256_castps256_ps128(f8));
+            _mm_storeu_ps((float*)(dst + str), _mm256_extractf128_ps(f8, 1));
+        }
+        if (i < count) {
             const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
-            const u8* src = base + (u64)(el - first) * fstride;
+            const u8* src = base + (u64)(el - first) * fstr;
             u32 w0; u16 w1;
             memcpy(&w0, src, 4); memcpy(&w1, src + 4, 2);
             u64 q = (u64)w0 | ((u64)w1 << 32);
-            __m128i h = _mm_shuffle_epi8(_mm_cvtsi64_si128((long long)q), bswap16);
-            __m128 f = _mm_cvtph_ps(h);
-            float* v = (float*)dst;
-            _mm_storeu_ps(v, f);
-            v[3] = 1.0f;
+            __m128i h = _mm_shuffle_epi8(_mm_cvtsi64_si128((long long)q), bswap3);
+            _mm_storeu_ps((float*)dst, _mm_or_ps(_mm_cvtph_ps(h), _mm256_castps256_ps128(one_w)));
         }
     } else {
-        for (u32 i = 0; i < count; i++, dst += stride) {
+        u32 i = 0;
+        for (; i + 2u <= count; i += 2u, dst += str * 2u) {
+            const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
+            const u32 el1 = (refs[i + 1u].vertex_id + refs[i + 1u].base_index) & 0x000FFFFFu;
+            __m128i r0 = _mm_loadl_epi64((const __m128i*)(base + (u64)(el0 - first) * fstr));
+            __m128i r1 = _mm_loadl_epi64((const __m128i*)(base + (u64)(el1 - first) * fstr));
+            __m128i h8 = _mm_shuffle_epi8(_mm_unpacklo_epi64(r0, r1), bswap16);
+            __m256 f8 = _mm256_cvtph_ps(h8);
+            _mm_storeu_ps((float*)dst, _mm256_castps256_ps128(f8));
+            _mm_storeu_ps((float*)(dst + str), _mm256_extractf128_ps(f8, 1));
+        }
+        if (i < count) {
             const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
-            const u8* src = base + (u64)(el - first) * fstride;
-            __m128i h = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)src), bswap16);
+            __m128i h = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)(base + (u64)(el - first) * fstr)), bswap16);
             _mm_storeu_ps((float*)dst, _mm_cvtph_ps(h));
         }
     }
@@ -536,13 +718,21 @@ int rsx_vertex_fetch_many(
 #if defined(__SSE4_1__)
                 const __m128i bswap32 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, -1,-1,-1,-1);
                 const __m128i one_w   = _mm_setr_epi32(0, 0, 0, 0x3F800000);
-                for (u32 i = 0; i < count; i++, dst += stride) {
-                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
-                    const u8* src = base + (u64)(el - first) * fstride;
-                    __m128i lo = _mm_loadl_epi64((const __m128i*)src);
-                    u32 w2; memcpy(&w2, src + 8, 4);
-                    __m128i v3 = _mm_or_si128(_mm_shuffle_epi8(_mm_insert_epi32(lo, (int)w2, 2), bswap32), one_w);
-                    _mm_storeu_si128((__m128i*)dst, v3);
+                if (fstride >= 16u) {
+                    for (u32 i = 0; i < count; i++, dst += stride) {
+                        const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                        __m128i v = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(base + (u64)(el - first) * fstride)), bswap32), one_w);
+                        _mm_storeu_si128((__m128i*)dst, v);
+                    }
+                } else {
+                    for (u32 i = 0; i < count; i++, dst += stride) {
+                        const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                        const u8* src = base + (u64)(el - first) * fstride;
+                        __m128i lo = _mm_loadl_epi64((const __m128i*)src);
+                        u32 w2; memcpy(&w2, src + 8, 4);
+                        __m128i v3 = _mm_or_si128(_mm_shuffle_epi8(_mm_insert_epi32(lo, (int)w2, 2), bswap32), one_w);
+                        _mm_storeu_si128((__m128i*)dst, v3);
+                    }
                 }
 #else
                 for (u32 i = 0; i < count; i++, dst += stride) {
@@ -604,7 +794,7 @@ int rsx_vertex_fetch_many(
             break;
         case RSX_VTX_TYPE_HALF:
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-            if (fast_plain && n >= 2u && rsx_has_f16c()) {
+            if (fast_plain && n >= 2u && rsx_has_f16c() && rsx_has_avx2()) {
                 rsx_fetch_half_f16c(base, first, fstride, refs, count,
                                     out + slot * 16u, stride, n);
                 break;
@@ -713,6 +903,13 @@ int rsx_vertex_fetch_many(
             }
             break;
         case RSX_VTX_TYPE_SNORM16:
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+            if (fast_plain && (n == 4u || n == 2u) && count >= 2u && rsx_has_avx2_fma()) {
+                rsx_fetch_snorm16_avx2_fma(base, first, fstride, refs, count,
+                                           out + slot * 16u, stride, n);
+                break;
+            }
+#endif
             if (fast_plain && n == 4u) {
                 u8* dst = out + slot * 16u;
 #if defined(__SSE4_1__)
@@ -843,6 +1040,12 @@ int rsx_vertex_fetch_many(
         case RSX_VTX_TYPE_CMP32:
             if (fast_plain) {
                 u8* dst = out + slot * 16u;
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+                if (count >= 2u && rsx_has_avx2_fma()) {
+                    rsx_fetch_cmp32_avx2_fma(base, first, fstride, refs, count, dst, stride);
+                    break;
+                }
+#endif
 #if defined(__SSE4_1__)
                 const __m128 divisor = _mm_setr_ps(1023.0f, 1023.0f, 511.0f, 1.0f);
                 const __m128 one_w   = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);

@@ -23,6 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__SSE4_1__)
+#include <immintrin.h>
+#endif
 #include "ps3emu/log_first.h"
 
 /* Guest memory and the RSX offset resolvers, declared the way every backend
@@ -2856,10 +2859,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u32 ucp = fixed ? 0 : eng_user_clip_key();
     const u32 dbz = fixed ? 0 : s_dbz.unit;   /* eng_depth_bounds_prepare: unit + 1 */
 
-    rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES] = {{0}};
+    rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES];
     u32 shadow_mask = 0;
     u32 shadow_unnorm_mask = 0;
-    u32 shadow_unnorm_dim[RSX_DSP_NUM_TEXTURES][2] = {{0}};
+    u32 shadow_unnorm_dim[RSX_DSP_NUM_TEXTURES][2];
     u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
     u32 gamma_units = 0;
     u8 expand_masks[RSX_DSP_NUM_TEXTURES] = {0};
@@ -2930,6 +2933,16 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
             if (!(expand_units & (1u << u))) expand_masks[u] = 0;
     }
+    if (shadow_mask) {
+        for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++)
+            if (!(shadow_mask & (1u << u)))
+                memset(&shadow[u], 0, sizeof(shadow[u]));
+    }
+    if (shadow_unnorm_mask) {
+        for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++)
+            if (!(shadow_unnorm_mask & (1u << u)))
+                shadow_unnorm_dim[u][0] = shadow_unnorm_dim[u][1] = 0;
+    }
     if (unnorm_mask) {
         for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++)
             if (!(unnorm_mask & (1u << u)))
@@ -2950,9 +2963,11 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     /* An antialiased target is held at its sample grid; WPOS must still count
      * pixels (rsx_fp_apply_wpos_grid). A resolution-scaled target additionally
      * scales SV_POSITION back to guest coordinates (rsx_fp_apply_wpos_scale). */
-    rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
-    const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
+    const u32 rt_aa = (rsx_dsp_reg(&g.rsx, 0x0208u) >> 12) & 0xFu;
+    const u32 wpos_grid[2] = {
+        (rt_aa >= 3u && rt_aa <= 5u) ? 2u : 1u,
+        (rt_aa == 4u || rt_aa == 5u) ? 2u : 1u,
+    };
     const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
     const int res_wpos_scaled = !fixed && target_surf && target_surf->scaled &&
         target_surf->phys_w && target_surf->phys_h &&
@@ -3321,6 +3336,75 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                 u32 fb = 0, fi = 0;
                 int overflow = 0;
                 if (!restart_en) {
+#if defined(__SSE4_1__)
+                    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+                    const __m128i hi_mask = _mm_set1_epi16((short)0xC000);
+                    __m128i vmin_v = _mm_set1_epi16((short)0xFFFF);
+                    __m128i vmax_v = _mm_setzero_si128();
+                    int used_simd = 0;
+#define DC_REMAP_ONE(V) do {                                            \
+    const u32 _vid = (u32)(V);                                          \
+    const u32 _ent = s_u16_map[_vid];                                   \
+    const u32 _is_new = ((_ent & 0xFFFF0000u) != gen_hi);               \
+    const u32 _idx = _is_new ? unique : (_ent & 0xFFFFu);               \
+    const u64 _ref64 = base_hi | (u64)_vid;                             \
+    memcpy(&refs[unique], &_ref64, 8);                                  \
+    s_u16_map[_vid] = gen_hi | _idx;                                    \
+    occ[src_n++] = _idx;                                                \
+    unique += _is_new;                                                  \
+} while (0)
+                    for (u32 b = 0; b < dc.n_idx; b++) {
+                        const u8* run = runs[b];
+                        const u32 bcount = dc.idx[b].count;
+                        u32 i = 0;
+                        for (; i + 8u <= bcount; i += 8u) {
+                            __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(run + (size_t)i * 2u)), bswap16);
+                            if (__builtin_expect(!_mm_testz_si128(v, hi_mask), 0))
+                                break;
+                            vmin_v = _mm_min_epu16(vmin_v, v);
+                            vmax_v = _mm_max_epu16(vmax_v, v);
+                            used_simd = 1;
+                            const u64 lo = (u64)_mm_cvtsi128_si64(v);
+                            const u64 hi = (u64)_mm_extract_epi64(v, 1);
+                            DC_REMAP_ONE(lo & 0xFFFFu);
+                            DC_REMAP_ONE((lo >> 16) & 0xFFFFu);
+                            DC_REMAP_ONE((lo >> 32) & 0xFFFFu);
+                            DC_REMAP_ONE(lo >> 48);
+                            DC_REMAP_ONE(hi & 0xFFFFu);
+                            DC_REMAP_ONE((hi >> 16) & 0xFFFFu);
+                            DC_REMAP_ONE((hi >> 32) & 0xFFFFu);
+                            DC_REMAP_ONE(hi >> 48);
+                        }
+                        for (; i < bcount; i++) {
+                            u16 raw16;
+                            memcpy(&raw16, run + (size_t)i * 2u, 2);
+                            const u32 vid = (u32)__builtin_bswap16(raw16);
+                            if (__builtin_expect(vid >= 16384u, 0)) {
+                                fb = b; fi = i; overflow = 1; break;
+                            }
+                            if (vid < min_vid) min_vid = vid;
+                            if (vid > max_vid) max_vid = vid;
+                            DC_REMAP_ONE(vid);
+                        }
+                        if (overflow) break;
+                    }
+                    if (used_simd && !overflow) {
+                        const u64 mn_lo = (u64)_mm_cvtsi128_si64(vmin_v);
+                        const u64 mn_hi = (u64)_mm_extract_epi64(vmin_v, 1);
+                        const u64 mx_lo = (u64)_mm_cvtsi128_si64(vmax_v);
+                        const u64 mx_hi = (u64)_mm_extract_epi64(vmax_v, 1);
+                        for (int k = 0; k < 4; k++) {
+                            u32 a = (u32)((mn_lo >> (k * 16)) & 0xFFFFu);
+                            u32 c = (u32)((mn_hi >> (k * 16)) & 0xFFFFu);
+                            u32 d = (u32)((mx_lo >> (k * 16)) & 0xFFFFu);
+                            u32 e = (u32)((mx_hi >> (k * 16)) & 0xFFFFu);
+                            if (a < min_vid) min_vid = a;
+                            if (c < min_vid) min_vid = c;
+                            if (d > max_vid) max_vid = d;
+                            if (e > max_vid) max_vid = e;
+                        }
+                    }
+#else
                     for (u32 b = 0; b < dc.n_idx; b++) {
                         const u8* run = runs[b];
                         const u32 bcount = dc.idx[b].count;
@@ -3348,7 +3432,104 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                         }
                         if (overflow) break;
                     }
+#endif
                 } else {
+#if defined(__SSE4_1__)
+                    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+                    const __m128i hi_mask = _mm_set1_epi16((short)0xC000);
+                    const int rv_in_low = (restart_val < 16384u);
+                    const __m128i v_rv = _mm_set1_epi16((short)(u16)restart_val);
+                    __m128i vmin_v = _mm_set1_epi16((short)0xFFFF);
+                    __m128i vmax_v = _mm_setzero_si128();
+                    int used_simd = 0;
+                    for (u32 b = 0; b < dc.n_idx; b++) {
+                        const u8* run = runs[b];
+                        const u32 bcount = dc.idx[b].count;
+                        u32 i = 0;
+                        for (; i + 8u <= bcount; ) {
+                            __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(run + (size_t)i * 2u)), bswap16);
+                            /* If all 8 indices < 16384 (and != restart_val), process the whole 8-pack fast. */
+                            int ok8 = _mm_testz_si128(v, hi_mask);
+                            if (ok8 && rv_in_low)
+                                ok8 = _mm_movemask_epi8(_mm_cmpeq_epi16(v, v_rv)) == 0;
+                            if (__builtin_expect(ok8, 1)) {
+                                vmin_v = _mm_min_epu16(vmin_v, v);
+                                vmax_v = _mm_max_epu16(vmax_v, v);
+                                used_simd = 1;
+                                const u64 lo = (u64)_mm_cvtsi128_si64(v);
+                                const u64 hi = (u64)_mm_extract_epi64(v, 1);
+                                DC_REMAP_ONE(lo & 0xFFFFu);
+                                DC_REMAP_ONE((lo >> 16) & 0xFFFFu);
+                                DC_REMAP_ONE((lo >> 32) & 0xFFFFu);
+                                DC_REMAP_ONE(lo >> 48);
+                                DC_REMAP_ONE(hi & 0xFFFFu);
+                                DC_REMAP_ONE((hi >> 16) & 0xFFFFu);
+                                DC_REMAP_ONE((hi >> 32) & 0xFFFFu);
+                                DC_REMAP_ONE(hi >> 48);
+                                i += 8u;
+                            } else {
+                                /* Scalar step across this 8-pack (handles restart cuts cleanly). */
+                                const u32 end8 = i + 8u;
+                                for (; i < end8; i++) {
+                                    u16 raw16;
+                                    memcpy(&raw16, run + (size_t)i * 2u, 2);
+                                    const u32 vid = (u32)__builtin_bswap16(raw16);
+                                    if (vid == restart_val) {
+                                        if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
+                                            dc.fetch_ok = 0;
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    if (__builtin_expect(vid >= 16384u, 0)) {
+                                        fb = b; fi = i; overflow = 1; break;
+                                    }
+                                    if (vid < min_vid) min_vid = vid;
+                                    if (vid > max_vid) max_vid = vid;
+                                    DC_REMAP_ONE(vid);
+                                }
+                                if (overflow) break;
+                            }
+                        }
+                        if (overflow) break;
+                        for (; i < bcount; i++) {
+                            u16 raw16;
+                            memcpy(&raw16, run + (size_t)i * 2u, 2);
+                            const u32 vid = (u32)__builtin_bswap16(raw16);
+                            if (vid == restart_val) {
+                                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, src_n)) {
+                                    dc.fetch_ok = 0;
+                                    return;
+                                }
+                                continue;
+                            }
+                            if (__builtin_expect(vid >= 16384u, 0)) {
+                                fb = b; fi = i; overflow = 1; break;
+                            }
+                            if (vid < min_vid) min_vid = vid;
+                            if (vid > max_vid) max_vid = vid;
+                            DC_REMAP_ONE(vid);
+                        }
+                        if (overflow) break;
+                    }
+                    if (used_simd && !overflow) {
+                        const u64 mn_lo = (u64)_mm_cvtsi128_si64(vmin_v);
+                        const u64 mn_hi = (u64)_mm_extract_epi64(vmin_v, 1);
+                        const u64 mx_lo = (u64)_mm_cvtsi128_si64(vmax_v);
+                        const u64 mx_hi = (u64)_mm_extract_epi64(vmax_v, 1);
+                        for (int k = 0; k < 4; k++) {
+                            u32 a = (u32)((mn_lo >> (k * 16)) & 0xFFFFu);
+                            u32 c = (u32)((mn_hi >> (k * 16)) & 0xFFFFu);
+                            u32 d = (u32)((mx_lo >> (k * 16)) & 0xFFFFu);
+                            u32 e = (u32)((mx_hi >> (k * 16)) & 0xFFFFu);
+                            if (a < min_vid) min_vid = a;
+                            if (c < min_vid) min_vid = c;
+                            if (d > max_vid) max_vid = d;
+                            if (e > max_vid) max_vid = e;
+                        }
+                    }
+#undef DC_REMAP_ONE
+#else
                     for (u32 b = 0; b < dc.n_idx; b++) {
                         const u8* run = runs[b];
                         const u32 bcount = dc.idx[b].count;
@@ -3383,6 +3564,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                         }
                         if (overflow) break;
                     }
+#endif
                 }
                 if (__builtin_expect(!overflow, 1)) {
                     dc.n_source_refs = src_n;
@@ -5009,6 +5191,33 @@ void rsx_draw_engine_method(u32 method, u32 arg)
     rsx_dispatch_method(&g.rsx, m, arg);
 }
 
+/* Classification of NV4097 methods 0x0000..0x1FFC (indexed by method >> 2):
+ *   0: pure state register write (g.rsx.seen[idx]++; g.rsx.regs[idx] = arg;)
+ *   1: has side-effects in rsx_dispatch_method (draws, begin/end, clear,
+ *      inline/immediate vertex constants, VP upload windows)
+ *   2: texture descriptor register (invalidate decode cache + pure write) */
+static u8 s_method_kind[2048];
+static int s_method_kind_ready = 0;
+static void eng_init_method_kind(void)
+{
+    memset(s_method_kind, 0, sizeof(s_method_kind));
+    for (u32 m = 0x1840u; m < 0x1880u; m += 4u) s_method_kind[m >> 2] = 2u;
+    for (u32 m = 0x1A00u; m < 0x1C00u; m += 4u) s_method_kind[m >> 2] = 2u;
+    for (u32 m = 0x0A80u; m < 0x0B00u; m += 4u) s_method_kind[m >> 2] = 1u;
+    for (u32 m = 0x0B80u; m < 0x0C00u; m += 4u) s_method_kind[m >> 2] = 1u;
+    for (u32 m = 0x1500u; m < 0x1600u; m += 4u) s_method_kind[m >> 2] = 1u;
+    for (u32 m = 0x1880u; m < 0x1A00u; m += 4u) s_method_kind[m >> 2] = 1u;
+    for (u32 m = 0x1E40u; m < 0x1E80u; m += 4u) s_method_kind[m >> 2] = 1u;
+    for (u32 m = 0x1F00u; m < 0x1F80u; m += 4u) s_method_kind[m >> 2] = 1u;
+    s_method_kind[0x1808u >> 2] = 1u; /* M_VERTEX_BEGIN_END */
+    s_method_kind[0x1814u >> 2] = 1u; /* M_VB_VERTEX_BATCH */
+    s_method_kind[0x1818u >> 2] = 1u; /* M_INLINE_ARRAY */
+    s_method_kind[0x1824u >> 2] = 1u; /* M_VB_INDEX_BATCH */
+    s_method_kind[0x1C0Cu >> 2] = 1u; /* DATA4F W immediate vertex */
+    s_method_kind[0x1D94u >> 2] = 1u; /* M_CLEAR_BUFFERS */
+    s_method_kind_ready = 1;
+}
+
 void rsx_draw_engine_method_run(u32 subch_bits, u32 method,
                                 const u8* be_words, u32 count, int non_inc)
 {
@@ -5017,6 +5226,14 @@ void rsx_draw_engine_method_run(u32 subch_bits, u32 method,
     if (raw0 < 0xE000u) {
         const u32 m0 = method & 0x1FFCu;
         const u32 m_end = non_inc ? m0 : (m0 + (count - 1u) * 4u);
+
+        /* Fast path 0: NV4097_NO_OPERATION (0x0100) single/non-inc burst. */
+        if (m0 == 0x0100u && (non_inc || count == 1u)) {
+            const u32 idx = 0x0100u >> 2;
+            g.rsx.seen[idx] += count;
+            g.rsx.regs[idx] = eng_read_be32(be_words + (size_t)(count - 1u) * 4u);
+            return;
+        }
 
         /* Fast path 1: Transform constant upload bursts (0x1EFC + 0x1F00..0x1F7C
          * from cellGcmSetVertexProgramConstants, or direct 0x1F00..0x1F7C). */
@@ -5136,22 +5353,41 @@ void rsx_draw_engine_method_run(u32 subch_bits, u32 method,
         }
 
         /* General fast loop for runs within 0..0x1FFC that don't touch VP
-         * upload windows: skip subchannel masking and VP checks per word. */
+         * upload windows: pure state register writes (~90% of FIFO words)
+         * bypass the cross-TU rsx_dispatch_method call completely. */
         if (m_end <= 0x1FFCu &&
             (m_end < 0x0B80u || m0 > 0x0BFCu) &&
             (m_end < 0x1F00u || m0 > 0x1F7Cu)) {
-            const int maybe_tex = (m_end >= 0x1840u && m0 < 0x1C00u);
-            if (!maybe_tex) {
-                for (u32 i = 0; i < count; i++) {
-                    const u32 cm = non_inc ? m0 : (m0 + i * 4u);
-                    rsx_dispatch_method(&g.rsx, cm, eng_read_be32(be_words + (size_t)i * 4u));
+            if (__builtin_expect(!s_method_kind_ready, 0)) eng_init_method_kind();
+            if (!non_inc) {
+                for (u32 i = 0, idx = m0 >> 2; i < count; i++, idx++) {
+                    const u32 arg = eng_read_be32(be_words + (size_t)i * 4u);
+                    const u8 kind = s_method_kind[idx];
+                    if (__builtin_expect(kind == 0u, 1)) {
+                        g.rsx.seen[idx]++;
+                        g.rsx.regs[idx] = arg;
+                    } else if (kind == 2u) {
+                        eng_texture_decode_invalidate(idx << 2, arg);
+                        g.rsx.seen[idx]++;
+                        g.rsx.regs[idx] = arg;
+                    } else {
+                        rsx_dispatch_method(&g.rsx, idx << 2, arg);
+                    }
                 }
             } else {
-                for (u32 i = 0; i < count; i++) {
-                    const u32 cm = non_inc ? m0 : (m0 + i * 4u);
-                    const u32 arg = eng_read_be32(be_words + (size_t)i * 4u);
-                    eng_texture_decode_invalidate(cm, arg);
-                    rsx_dispatch_method(&g.rsx, cm, arg);
+                const u32 idx = m0 >> 2;
+                const u8 kind = s_method_kind[idx];
+                if (__builtin_expect(kind == 0u, 1)) {
+                    g.rsx.seen[idx] += count;
+                    g.rsx.regs[idx] = eng_read_be32(be_words + (size_t)(count - 1u) * 4u);
+                } else if (kind == 2u) {
+                    const u32 arg = eng_read_be32(be_words + (size_t)(count - 1u) * 4u);
+                    eng_texture_decode_invalidate(m0, arg);
+                    g.rsx.seen[idx] += count;
+                    g.rsx.regs[idx] = arg;
+                } else {
+                    for (u32 i = 0; i < count; i++)
+                        rsx_dispatch_method(&g.rsx, m0, eng_read_be32(be_words + (size_t)i * 4u));
                 }
             }
             return;

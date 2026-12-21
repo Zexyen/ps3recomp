@@ -2457,14 +2457,24 @@ static int gcm_legacy_method_has_effect(u32 m)
  * is 0: {0x0050, 0x0104, 0x0180, 0x01A4, 0x01A8, 0x1800, 0x1D6C, 0x1D70, 0x1D74}. */
 static inline int gcm_3d_run_needs_gcm(u32 method, u32 count, int non_inc)
 {
-    if (non_inc) {
-        if (method > 0x01A8u && method != 0x1800u &&
-            (method < 0x1D6Cu || method > 0x1D74u))
+    if (non_inc || count <= 1u) {
+        if (__builtin_expect(method > 0x01A8u && method < 0x1800u, 1))
+            return 0;
+        if (method == 0x0100u) return 0;
+        return method == 0x0050u || method == 0x0104u || method == 0x0180u ||
+               method == 0x01A4u || method == 0x01A8u || method == 0x1800u ||
+               (method >= 0x1D6Cu && method <= 0x1D74u);
+    }
+    const u32 end_m = method + (count - 1u) * 4u;
+    if (__builtin_expect(method > 0x01A8u, 1)) {
+        if (end_m < 0x1800u || (method > 0x1800u && end_m < 0x1D6Cu) || method > 0x1D74u)
             return 0;
         return 1;
     }
-    const u32 end_m = method + (count - 1u) * 4u;
-    if (method > 0x01A8u && (end_m < 0x1800u || (method > 0x1800u && end_m < 0x1D6Cu) || method > 0x1D74u))
+    if (end_m < 0x0050u ||
+        (method > 0x0050u && end_m < 0x0104u) ||
+        (method > 0x0104u && end_m < 0x0180u) ||
+        (method > 0x0180u && end_m < 0x01A4u))
         return 0;
     return 1;
 }
@@ -2737,13 +2747,31 @@ static void gcm_rsx_process_fifo_unlocked(void)
           fflush(stderr);
       } }
 
+    static int s_ws = -1;
+    if (__builtin_expect(s_ws < 0, 0)) { const char* e = getenv("GCM_WORD_STATS"); s_ws = e ? atoi(e) : 0; }
+    static int s_s1_2d = -1;
+    if (__builtin_expect(s_s1_2d < 0, 0)) { const char* e = getenv("GCM_SUBCH1_2D"); s_s1_2d = e ? atoi(e) : 0; }
+    const int ws = s_ws;
+    const int s1_2d = s_s1_2d;
+    u32 io_cache_pg = 0xFFFFFFFFu;
+    u32 io_cache_ea = 0u;
     int budget = 0x100000;                    /* words per tick cap */
     /* GCM_DRAINDBG also reports WHY each pass stopped. A drain that ends far
      * short of `put` every tick is the signature of a FIFO that can never
      * catch up, and the reason is the whole diagnosis. */
     const char* why = "caught-up";
     while (s_fifo_getoff != put && budget-- > 0) {
-        u32 ea = gcm_io2ea(s_fifo_getoff);
+        const u32 cur_pg = s_fifo_getoff >> 20;
+        u32 ea;
+        if (__builtin_expect(cur_pg == io_cache_pg, 1)) {
+            ea = io_cache_ea | (s_fifo_getoff & 0xFFFFFu);
+        } else {
+            ea = gcm_io2ea(s_fifo_getoff);
+            if (__builtin_expect(ea != 0u, 1)) {
+                io_cache_pg = cur_pg;
+                io_cache_ea = ea & ~0xFFFFFu;
+            }
+        }
         if (!ea) {
             /* get is sitting on an IO offset with no mapping -- the title
              * branched into a region and then unmapped it, or the offset was
@@ -2774,17 +2802,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
         if (s_fifo_getoff < put) s_last_ring_off = s_fifo_getoff + 4;
-        s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
-        s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+        s_tr_off[s_tr_i & (GCM_TRACE_N - 1u)] = s_fifo_getoff;
+        s_tr_w[s_tr_i & (GCM_TRACE_N - 1u)] = w;
         s_tr_i++;
-        if (w && ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u)) {
-            s_cf_off[s_cf_i % 8] = s_fifo_getoff; s_cf_w[s_cf_i % 8] = w; s_cf_i++; }
+        if (__builtin_expect(w != 0u && ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u), 0)) {
+            s_cf_off[s_cf_i & 7u] = s_fifo_getoff; s_cf_w[s_cf_i & 7u] = w; s_cf_i++; }
         /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
          * walked -- a frame that is mostly NOPs is reserved space someone
          * (an SPU job) was supposed to fill. */
-        { static int ws = -1; static unsigned long long nop, hdr, jmp, cal, ret, t0;
-          if (ws < 0) { const char* e = getenv("GCM_WORD_STATS"); ws = e ? atoi(e) : 0; }
-          if (ws > 0) {
+        if (__builtin_expect(ws > 0, 0)) {
+          static unsigned long long nop, hdr, jmp, cal, ret, t0;
               if (!w && s_fifo_getoff < put) { static int mm = 0;
                   const u32 alias = s_fifo_getoff + 0x11000000u;
                   if (mm < 6 && ea != alias && vm_read32(alias)) { mm++;
@@ -2801,11 +2828,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
               if (now - t0 >= (unsigned long long)ws * 1000u) {
                   fprintf(stderr, "[words] nop=%llu hdr=%llu jump=%llu call=%llu ret=%llu get=0x%08X put=0x%08X jumps:",
                           nop, hdr, jmp, cal, ret, s_fifo_getoff, put);
-                  for (u32 t = 4; t >= 1; t--) { u32 q = (s_cf_i - t) % 8;
+                  for (u32 t = 4; t >= 1; t--) { u32 q = (s_cf_i - t) & 7u;
                       fprintf(stderr, " %08X@%08X", s_cf_w[q], s_cf_off[q]); }
                   fprintf(stderr, "\n");
                   nop = hdr = jmp = cal = ret = 0; t0 = now;
-              } } }
+              } }
         /* A run of NOP words. God of War HD builds command blocks on SPUs into
          * fixed-size reservations and leaves the rest of each one zero: in
          * gameplay about 4.6 million NOPs a second against 1.2 million command
@@ -3084,8 +3111,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
-            static int s1_2d = -1;
-            if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
             /* A run of 3D methods inside one 1 MB IO page, with no per-word
              * diagnostic on: its words are contiguous in guest memory, so the
              * offset is translated once and the per-word checks below, none of
@@ -3094,7 +3119,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * constant words a second). */
             if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
-                const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
+                const u32 dea = (__builtin_expect(((s_fifo_getoff + 4u) >> 20) == cur_pg, 1))
+                    ? (ea + 4u) : gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
                     const u32 end_off = s_fifo_getoff + 4 + count * 4;
                     if (!draw_eng && type == 0 && rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {

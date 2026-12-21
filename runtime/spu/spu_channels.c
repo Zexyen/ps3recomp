@@ -671,28 +671,45 @@ static inline int spu_atomic_diag_any(void)
     return s_any;
 }
 
-static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+#if defined(__SSE2__)
+static inline int spu_line_eq128(const uint8_t* a, const uint8_t* b)
 {
-    /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
-     * the bottom used to filter -- so the uncommitted-EA guard below reported
-     * ORDINARY DMA as `[spu-atomic]`. A plain put (0x20) to a garbage EA read
-     * as an atomic spin, which is a genuinely misleading place to start
-     * debugging from. Non-atomic commands belong to the DMA engine. */
-    if (cmd != MFC_GETLLAR_CMD && cmd != MFC_PUTLLC_CMD &&
-        cmd != MFC_PUTLLUC_CMD && cmd != MFC_PUTQLLUC_CMD)
-        return 0;
+    __m128i d = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +   0)), _mm_loadu_si128((const __m128i*)(b +   0)));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +  16)), _mm_loadu_si128((const __m128i*)(b +  16))));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +  32)), _mm_loadu_si128((const __m128i*)(b +  32))));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +  48)), _mm_loadu_si128((const __m128i*)(b +  48))));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +  64)), _mm_loadu_si128((const __m128i*)(b +  64))));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +  80)), _mm_loadu_si128((const __m128i*)(b +  80))));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a +  96)), _mm_loadu_si128((const __m128i*)(b +  96))));
+    d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a + 112)), _mm_loadu_si128((const __m128i*)(b + 112))));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xFFFF;
+}
+static inline void spu_line_copy128(uint8_t* dst, const uint8_t* src)
+{
+    __m128i v0 = _mm_loadu_si128((const __m128i*)(src +   0));
+    __m128i v1 = _mm_loadu_si128((const __m128i*)(src +  16));
+    __m128i v2 = _mm_loadu_si128((const __m128i*)(src +  32));
+    __m128i v3 = _mm_loadu_si128((const __m128i*)(src +  48));
+    __m128i v4 = _mm_loadu_si128((const __m128i*)(src +  64));
+    __m128i v5 = _mm_loadu_si128((const __m128i*)(src +  80));
+    __m128i v6 = _mm_loadu_si128((const __m128i*)(src +  96));
+    __m128i v7 = _mm_loadu_si128((const __m128i*)(src + 112));
+    _mm_storeu_si128((__m128i*)(dst +   0), v0);
+    _mm_storeu_si128((__m128i*)(dst +  16), v1);
+    _mm_storeu_si128((__m128i*)(dst +  32), v2);
+    _mm_storeu_si128((__m128i*)(dst +  48), v3);
+    _mm_storeu_si128((__m128i*)(dst +  64), v4);
+    _mm_storeu_si128((__m128i*)(dst +  80), v5);
+    _mm_storeu_si128((__m128i*)(dst +  96), v6);
+    _mm_storeu_si128((__m128i*)(dst + 112), v7);
+}
+#else
+static inline int spu_line_eq128(const uint8_t* a, const uint8_t* b) { return memcmp(a, b, MFC_ATOMIC_LINE) == 0; }
+static inline void spu_line_copy128(uint8_t* dst, const uint8_t* src) { memcpy(dst, src, MFC_ATOMIC_LINE); }
+#endif
 
-    uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
-    /* The line moves to and from a 128-byte aligned local-store address: the
-     * low seven bits of MFC_LSA are ignored, as those of the EA are. Used
-     * unmasked, an unaligned LSA put the line at the wrong place, and one in
-     * the last 128 bytes of local store carried the copy past the end of the
-     * store and over the context behind it. */
-    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
-    uint8_t* ls  = &ctx->ls[lsa];
-    uint8_t* mem = vm_base + ea;
-
-    if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+static __attribute__((noinline, cold)) void spu_mfc_atomic_diag_pre(spu_context* ctx, uint32_t cmd, uint32_t ea)
+{
     { static int s_t = -1; if (s_t < 0) s_t = getenv("SPU_POLLTRACE") ? 1 : 0;
       if (s_t) { static uint64_t s_n = 0; static uint32_t s_lastea = 0;
         if ((++s_n % 2000000) == 0 || ea != s_lastea) {
@@ -700,16 +717,11 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
             fprintf(stderr, "[atomcnt] %llu atomic ops; last cmd=0x%X ea=0x%08X\n",
                     (unsigned long long)s_n, cmd, ea);
           s_lastea = ea; } } }
-    /* SPU_ATOMTRACE=1 keeps the old 40-line cap; =<N> raises it. A busy image
-     * (FMOD) exhausts 40 before a quieter one issues its first atomic, which
-     * reads as "that image never does atomics" when it simply never got a line. */
     { static int s_at = -1;
       if (s_at < 0) { const char* e = getenv("SPU_ATOMTRACE");
                       int v = e ? atoi(e) : 0; s_at = e ? (v > 1 ? v : 40) : 0; }
       if (s_at) { static int _a=0; if (PS3_LOG_FIRST(_a, s_at))
         fprintf(stderr, "[atom] cmd=0x%02X ea=0x%08X (img=%d)\n", cmd, ea, ctx->image_id); } }
-    /* cri task (img22) atomic on the taskset: dump the loaded bitset line so we can
-     * see if the task reads MY taskset (0x4005E000) with my READY bit, or elsewhere. */
     { static int s_ct=-1; if(s_ct<0) s_ct=getenv("SPU_ATOMTRACE")?1:0;
       if(s_ct && ctx->image_id==22 && cmd==0xD0 && mfc_ea_range_committed(ea,16)) {
         static int _c=0; if(PS3_LOG_FIRST(_c, 24)){
@@ -719,10 +731,6 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
             ea, BW(0),BW(4),BW(8),BW(0xC), BW(0x10),BW(0x14),BW(0x18),BW(0x1C), BW(0x20),BW(0x24),BW(0x28),BW(0x2C));
           #undef BW
         } } }
-    /* YDKJ_CRI_R4: dump the CellSpursTaskset bitsets when the policy atomically
-     * touches my taskset (0x0F000000), to watch the task-activation state machine
-     * (why task0 isn't selected+first-run). running@0 ready@0x10 pending@0x20
-     * enabled@0x30 signalled@0x40 waiting@0x50 (each 16B; word0 = MSB, task0=bit127). */
     { static int s_td = -1; if (s_td < 0) s_td = (getenv("YDKJ_CRI_CHAIN") && getenv("SPU_ATOMTRACE")) ? 1 : 0;
       if (s_td && ea >= 0x0F000000u && ea < 0x0F001900u) {
         extern uint8_t* vm_base;
@@ -734,41 +742,31 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
             #undef TW
         }
       } }
-    }
+}
 
-    /* Guard atomic line ops against an uncommitted/garbage EA (e.g. a SPURS
-     * policy computing a lock-line address from an incomplete instance context).
-     * Same rationale as the DMA EA guard: a bad guest atomic must not segfault
-     * the host. GETLLAR returns a zeroed line (no reservation); PUTLLC fails. */
-    if (__builtin_expect(!mfc_ea_line_committed(ea), 0)) {
-        static int s_w = 0;
-        if (PS3_LOG_FIRST(s_w, 16))
-            fprintf(stderr, "[spu-atomic] cmd=0x%X ea=0x%08X pc=0x%05X img=%d uncommitted -- skipped\n",
-                    cmd, ea, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->image_id);
-        if (cmd == MFC_GETLLAR_CMD) {
-            memset(ls, 0, MFC_ATOMIC_LINE);
-            ctx->resv_ea = ea; ctx->resv_valid = 0; ctx->atomic_stat = 4;
-        } else {
-            ctx->atomic_stat = 1;   /* PUTLLC failure (line "moved") */
-        }
-        return 1;
+static __attribute__((noinline, cold)) void spu_mfc_atomic_uncommitted(spu_context* ctx, uint32_t cmd, uint32_t ea, uint8_t* ls)
+{
+    static int s_w = 0;
+    if (PS3_LOG_FIRST(s_w, 16))
+        fprintf(stderr, "[spu-atomic] cmd=0x%X ea=0x%08X pc=0x%05X img=%d uncommitted -- skipped\n",
+                cmd, ea, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->image_id);
+    if (cmd == MFC_GETLLAR_CMD) {
+        memset(ls, 0, MFC_ATOMIC_LINE);
+        ctx->resv_ea = ea; ctx->resv_valid = 0; ctx->atomic_stat = 4;
+    } else {
+        ctx->atomic_stat = 1;   /* PUTLLC failure (line "moved") */
     }
+}
 
-    if (__builtin_expect(spu_atomic_diag_any(), 0)) {
-    /* SPU_ATOM_EA=<hex>: log every lock-line atomic touching that EA`s 128B line.
-     * SPU_ATOM_FULL=1 additionally dumps 32 bytes of the line before and after.
-     *
-     * Built into ONE buffer and written with a single fprintf: several SPU host
-     * threads and the PPU all write stderr, so a dump split across many fprintf
-     * calls comes out shredded and unreadable exactly when it matters. */
+static __attribute__((noinline, cold)) void spu_mfc_atomic_diag_ea(spu_context* ctx, uint32_t cmd, uint32_t ea, const uint8_t* ls)
+{
     { static int s_ae = -1; static uint32_t s_aea;
       if (s_ae < 0) { const char* e = getenv("SPU_ATOM_EA");
         s_aea = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_ae = s_aea ? 1 : 0;
         if (s_ae == 1) { extern uint32_t g_barrier_sync_watch;
-            g_barrier_sync_watch = s_aea; } /* arm PUTLLC OK/FAIL verdict log */ }
+            g_barrier_sync_watch = s_aea; } }
       if (s_ae == 1 && ((uint32_t)ea & ~127u) == s_aea) {
           static int _n = 0, s_cap = -1;
-          /* SPU_ATOM_EA_MAX=<n>: lines to print (default 48, 0 = unlimited). */
           if (s_cap < 0) { const char* m = getenv("SPU_ATOM_EA_MAX"); s_cap = m ? atoi(m) : 48; }
           if (!s_cap || PS3_LOG_FIRST(_n, s_cap)) {
               extern uint8_t* vm_base;
@@ -776,13 +774,11 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
               static int s_af = -1;
               if (s_af < 0) { const char* f = getenv("SPU_ATOM_FULL"); s_af = f ? (atoi(f) > 1 ? 2 : 1) : 0; }
               char buf[1024]; int p = 0;
-              /* lr (gpr[0]) as well as pc: these atomics sit in generic helpers,
-               * so pc names the HELPER and only lr names the real caller. */
               p += snprintf(buf + p, sizeof buf - p,
                             "[atom-ea] cmd=0x%X img=%d pc=0x%05X lr=0x%05X ea=0x%08X",
                             cmd, ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK,
                             ctx->gpr[0]._u32[0] & SPU_LS_MASK, (uint32_t)ea);
-              int nb = s_af == 2 ? 128 : s_af ? 64 : 8;   /* 64 covers +0x30 pendingRecv; =2 the whole line */
+              int nb = s_af == 2 ? 128 : s_af ? 64 : 8;
               p += snprintf(buf + p, sizeof buf - p, " RAM=");
               for (int i = 0; i < nb && p < (int)sizeof buf - 4; i++)
                   p += snprintf(buf + p, sizeof buf - p, "%02X%s", r[i],
@@ -796,37 +792,188 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
               fprintf(stderr, "%s\n", buf); fflush(stderr);
           }
       } }
+}
+
+static __attribute__((noinline, cold)) void spu_mfc_atomic_sync_log(spu_context* ctx, uint32_t cmd, uint32_t ea, uint32_t b)
+{
+    if (ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 64))
+            fprintf(stderr, "[sync-atomic] %s img=%d pc=0x%05X ea=0x%08X\n",
+                    cmd == MFC_GETLLAR_CMD ? "GETLLAR" :
+                    cmd == MFC_PUTLLC_CMD ? "PUTLLC" : "PUTLLUC",
+                    ctx->image_id, (uint32_t)ctx->pc, ea);
     }
-    /* Bink sync-line atomic trace (armed by the PPU-side producer probe). */
+}
+
+static __attribute__((noinline, cold)) void spu_mfc_atomic_spin_log(spu_context* ctx, uint32_t ea)
+{
+    const uint8_t* m = vm_base + ea;
+    fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
+                    " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+            ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
+            m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
+}
+
+static __attribute__((noinline, cold)) void spu_mfc_atomic_diag_llar(spu_context* ctx, uint32_t ea, uint32_t lsa, const uint8_t* ls, const uint8_t* mem)
+{
+    static int s_lw2 = -2; static uint32_t s_lwea;
+    if (s_lw2 == -2) { const char* e6 = getenv("SPU_LLARWATCH");
+                       s_lw2 = e6 ? 1 : 0;
+                       s_lwea = e6 ? (uint32_t)strtoul(e6, 0, 16) & ~127u : 0u; }
+    if (s_lw2 && (ea & ~127u) == s_lwea) {
+        static unsigned long ln;
+        { static uint32_t seen[8]; static unsigned long cnt[8]; static int ns;
+          int f = -1;
+          for (int z = 0; z < ns; z++) if (seen[z] == lsa) { f = z; break; }
+          if (f < 0 && ns < 8) { f = ns; seen[ns] = lsa; cnt[ns] = 0; ns++; }
+          if (f >= 0) cnt[f]++;
+          if ((ln % 4096) == 0) {
+              fprintf(stderr, "[llar-lsa] %lu GETLLARs on 0x%08X;", ln, ea);
+              for (int z = 0; z < ns; z++)
+                  fprintf(stderr, " lsa=0x%05X x%lu", seen[z], cnt[z]);
+              fprintf(stderr, "\n"); fflush(stderr);
+          } }
+        if (++ln <= 8 || (ln % 256) == 0) {
+            const uint8_t* q = ls;
+            const uint32_t landed = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16)
+                                  | ((uint32_t)q[2] << 8) | q[3];
+            const uint8_t* m8 = mem;
+            const uint32_t frommem = ((uint32_t)m8[0] << 24) | ((uint32_t)m8[1] << 16)
+                                   | ((uint32_t)m8[2] << 8) | m8[3];
+            const uint8_t* mir = ctx->ls + 0x10800u;
+            const uint32_t mirw = ((uint32_t)mir[0] << 24) | ((uint32_t)mir[1] << 16)
+                                | ((uint32_t)mir[2] << 8) | mir[3];
+            fprintf(stderr, "[llar] n=%lu spu%u pc=0x%05X lsa=0x%05X"
+                            " ea=0x%08X mem=0x%08X landed=0x%08X"
+                            " mirror[0x10800]=0x%08X r90=0x%08X\n",
+                    ln, (unsigned)(ctx->spu_id & 7u),
+                    (uint32_t)ctx->pc & SPU_LS_MASK, lsa, ea,
+                    frommem, landed, mirw, ctx->gpr[90]._u32[0]);
+            fflush(stderr);
+        }
+    }
+}
+
+static __attribute__((noinline, cold)) void spu_mfc_atomic_diag_putllc_ok(spu_context* ctx, uint32_t ea, uint32_t lsa)
+{
+    static int s_w = -1;
+    if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+    if (s_w) { static unsigned long long n;
+        if ((++n % 100000) == 1) {
+            uint32_t w[8] = {0,0,0,0,0,0,0,0};
+            for (int _i = 0; _i < 8; _i++) {
+                uint32_t t = 0;
+                memcpy(&t, (const unsigned char*)ctx->ls + ((lsa + _i*4) & SPU_LS_MASK), 4);
+                w[_i] = __builtin_bswap32(t);
+            }
+            fprintf(stderr, "[putllc-ok] %llu: img=%d ctx=%p ea=0x%08X"
+                            " line=%08X %08X %08X %08X %08X %08X %08X %08X\n",
+                    n, ctx->image_id, (void*)ctx, ea,
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); } }
+}
+
+static __attribute__((noinline, cold)) void spu_mfc_atomic_diag_putllc_fail(spu_context* ctx, uint32_t ea)
+{
+    static int s_w = -1;
+    if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+    if (s_w) {
+        static unsigned long long n_noresv, n_ea, n_line;
+        if (!ctx->resv_valid)            n_noresv++;
+        else if (ctx->resv_ea != ea)     n_ea++;
+        else                             n_line++;
+        static unsigned long long total;
+        if ((++total % 500000) == 0) {
+            fprintf(stderr, "[putllc-why] %llu fails: no-reservation=%llu"
+                            " ea-mismatch=%llu line-changed=%llu"
+                            " (last ea=0x%08X img=%d resv_ea=0x%08X"
+                            " getllar=%llu)\n",
+                    total, n_noresv, n_ea, n_line, ea, ctx->image_id,
+                    ctx->resv_ea, (unsigned long long)ctx->dbg_getllar);
+            fflush(stderr);
+        }
+    }
+}
+
+static __attribute__((noinline, cold)) void spu_mfc_atomic_diag_putllc_post(spu_context* ctx, uint32_t ea)
+{
+    extern uint32_t g_barrier_sync_watch;
+    uint32_t b = g_barrier_sync_watch;
+    if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 96) && ctx->atomic_stat == 0) {
+            uint32_t sn = ((uint32_t)ctx->ls[0x1C8]<<24)|((uint32_t)ctx->ls[0x1C9]<<16)|
+                          ((uint32_t)ctx->ls[0x1CA]<<8)|ctx->ls[0x1CB];
+            extern uint8_t* vm_base;
+            const uint8_t* r = vm_base + b + 0x70;
+            fprintf(stderr, "[sync-atomic] PUTLLC-OK spuNum=%u ea=+0x%X lanes@row3={%u %u %u %u %u %u %u}\n",
+                    sn, ea - b,
+                    (r[2]<<8)|r[3],(r[4]<<8)|r[5],(r[6]<<8)|r[7],(r[8]<<8)|r[9],
+                    (r[10]<<8)|r[11],(r[12]<<8)|r[13],(r[14]<<8)|r[15]);
+        }
+    }
+    static int s_v = -1; static uint32_t s_vl;
+    if (s_v < 0) { const char* e = getenv("SPU_ATOM_EA");
+                   s_vl = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_v = s_vl ? 1 : 0; }
+    if (s_v && (ea & ~127u) == s_vl)
+        fprintf(stderr, "[atom-ea] PUTLLC %s lr=0x%05X ea=0x%08X\n",
+                ctx->atomic_stat ? "FAIL" : "OK",
+                ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea);
+}
+
+static __attribute__((noinline, cold)) void spu_wrch_hist(uint32_t channel, int period)
+{
+    static unsigned long long w[128]; static unsigned long long n;
+    w[channel & 127]++;
+    if ((++n % (unsigned long long)period) == 0) {
+        fprintf(stderr, "[chw] %llu writes:%c", n, 10);
+        for (int i = 0; i < 128; i++) if (w[i])
+            fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10);
+    }
+}
+
+static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+{
+    /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
+     * the bottom used to filter -- so the uncommitted-EA guard below reported
+     * ORDINARY DMA as `[spu-atomic]`. A plain put (0x20) to a garbage EA read
+     * as an atomic spin, which is a genuinely misleading place to start
+     * debugging from. Non-atomic commands belong to the DMA engine. */
+    if (cmd != MFC_GETLLAR_CMD && cmd != MFC_PUTLLC_CMD &&
+        cmd != MFC_PUTLLUC_CMD && cmd != MFC_PUTQLLUC_CMD)
+        return 0;
+
+    const int diag = spu_atomic_diag_any();
+    uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
+    /* The line moves to and from a 128-byte aligned local-store address: the
+     * low seven bits of MFC_LSA are ignored, as those of the EA are. */
+    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
+    uint8_t* ls  = &ctx->ls[lsa];
+    uint8_t* mem = vm_base + ea;
+
+    if (__builtin_expect(diag, 0))
+        spu_mfc_atomic_diag_pre(ctx, cmd, ea);
+
+    if (__builtin_expect(!mfc_ea_line_committed(ea), 0)) {
+        spu_mfc_atomic_uncommitted(ctx, cmd, ea, ls);
+        return 1;
+    }
+
+    if (__builtin_expect(diag, 0))
+        spu_mfc_atomic_diag_ea(ctx, cmd, ea, ls);
+
     { extern uint32_t g_barrier_sync_watch;
       uint32_t b = g_barrier_sync_watch;
-      if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
-          static int _n = 0;
-          if (PS3_LOG_FIRST(_n, 64))
-              fprintf(stderr, "[sync-atomic] %s img=%d pc=0x%05X ea=0x%08X\n",
-                      cmd == MFC_GETLLAR_CMD ? "GETLLAR" :
-                      cmd == MFC_PUTLLC_CMD ? "PUTLLC" : "PUTLLUC",
-                      ctx->image_id, (uint32_t)ctx->pc, ea);
-      } }
+      if (__builtin_expect(b != 0, 0))
+          spu_mfc_atomic_sync_log(ctx, cmd, ea, b); }
+
     switch (cmd) {
     case MFC_GETLLAR_CMD: {
-        /* Lockstep tick: a guest GETLLAR..PUTLLC poll loop is intra-function
-         * (all gotos), so it never crosses the SPU_DRAIN tick site -- without a
-         * tick here a polling SPU would hold the run token forever while the
-         * peer that must WRITE the line waits for it (canersaka ticks the
-         * GETLLAR fast+slow paths for exactly this reason). */
         if (__builtin_expect(g_yz_lockstep_on != 0, 0))
             yz_lockstep_tick(ctx);
-        /* A registered holder re-reading an already marked line -- every
-         * policy-module poll -- publishes its reservation and copies without
-         * the lock; any write the copy misses ends that reservation (see
-         * spu_coh_reserve_fast). Anything else takes the lock as before. */
         const int llar_fast = spu_coh_reserve_fast(ctx, ea);
-        if (!llar_fast) {
+        if (__builtin_expect(!llar_fast, 0)) {
             spu_lockline_lock();
-            /* Tell the PPU store paths this line is live, so a store into it goes
-             * through the lock and raises SPU_EVENT_LR here instead of landing
-             * unannounced. Nothing else about this transaction changes. */
             spu_coh_reserve(ctx, ea);
         }
 
@@ -857,153 +1004,52 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
             memcpy(rv, line_tmp, MFC_ATOMIC_LINE);
 #endif
         }
-        /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
-         * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
-         * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
-        if (!llar_fast) { ctx->resv_ea = ea; ctx->resv_valid = 1; }   /* the fast path published it already */
+        if (__builtin_expect(!llar_fast, 0)) { ctx->resv_ea = ea; ctx->resv_valid = 1; }
         ctx->atomic_stat = 4;
         ctx->dbg_getllar++;
-        /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
-         * that nobody is releasing (a ticket lock, a counter barrier). Say so
-         * once per line with the line's head, so the stuck word is visible
-         * without a per-function probe. */
         static SPU_THREAD_LOCAL uint32_t t_llar_ea;
         static SPU_THREAD_LOCAL unsigned long t_llar_n;
         if (ea != t_llar_ea) { t_llar_ea = ea; t_llar_n = 0; }
-        else if (++t_llar_n == 4000000u) {
-            const uint8_t* m = vm_base + ea;
-            fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
-                            " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
-                    ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
-                    m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
-        }
-        if (!llar_fast) spu_lockline_unlock();
-        if (__builtin_expect(spu_atomic_diag_any(), 0)) {
-        { static int s_lw2 = -2; static uint32_t s_lwea;
-          if (s_lw2 == -2) { const char* e6 = getenv("SPU_LLARWATCH");
-                             s_lw2 = e6 ? 1 : 0;
-                             s_lwea = e6 ? (uint32_t)strtoul(e6, 0, 16) & ~127u : 0u; }
-          if (s_lw2 && (ea & ~127u) == s_lwea) {
-              static unsigned long ln;
-              { static uint32_t seen[8]; static unsigned long cnt[8]; static int ns;
-                int f = -1;
-                for (int z = 0; z < ns; z++) if (seen[z] == lsa) { f = z; break; }
-                if (f < 0 && ns < 8) { f = ns; seen[ns] = lsa; cnt[ns] = 0; ns++; }
-                if (f >= 0) cnt[f]++;
-                if ((ln % 4096) == 0) {
-                    fprintf(stderr, "[llar-lsa] %lu GETLLARs on 0x%08X;", ln, ea);
-                    for (int z = 0; z < ns; z++)
-                        fprintf(stderr, " lsa=0x%05X x%lu", seen[z], cnt[z]);
-                    fprintf(stderr, "\n"); fflush(stderr);
-                } }
-              if (++ln <= 8 || (ln % 256) == 0) {
-                  const uint8_t* q = (const uint8_t*)ls;
-                  const uint32_t landed = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16)
-                                        | ((uint32_t)q[2] << 8) | q[3];
-                  const uint8_t* m8 = (const uint8_t*)mem;
-                  const uint32_t frommem = ((uint32_t)m8[0] << 24) | ((uint32_t)m8[1] << 16)
-                                         | ((uint32_t)m8[2] << 8) | m8[3];
-                  const uint8_t* mir = ctx->ls + 0x10800u;
-                  const uint32_t mirw = ((uint32_t)mir[0] << 24) | ((uint32_t)mir[1] << 16)
-                                      | ((uint32_t)mir[2] << 8) | mir[3];
-                  fprintf(stderr, "[llar] n=%lu spu%u pc=0x%05X lsa=0x%05X"
-                                  " ea=0x%08X mem=0x%08X landed=0x%08X"
-                                  " mirror[0x10800]=0x%08X r90=0x%08X\n",
-                          ln, (unsigned)(ctx->spu_id & 7u),
-                          (uint32_t)ctx->pc & SPU_LS_MASK, lsa, ea,
-                          frommem, landed, mirw, ctx->gpr[90]._u32[0]);
-                  fflush(stderr);
-              }
-          } }
-        }
+        else if (__builtin_expect(++t_llar_n == 4000000u, 0))
+            spu_mfc_atomic_spin_log(ctx, ea);
+        if (__builtin_expect(!llar_fast, 0)) spu_lockline_unlock();
+        if (__builtin_expect(diag, 0))
+            spu_mfc_atomic_diag_llar(ctx, ea, lsa, ls, mem);
         return 1;
     }
 
     case MFC_PUTLLC_CMD:
-        if (__builtin_expect(spu_atomic_diag_any(), 0))
-            g_spu_putllc_count++;   /* run-scoped delta read by the PM flow trace */
+        if (__builtin_expect(diag, 0))
+            g_spu_putllc_count++;
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (__builtin_expect(b != 0, 0) && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         spu_lockline_lock_ea(ea);
-        if (ctx->resv_valid && ctx->resv_ea == ea &&
-            memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
-            if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+        if (__builtin_expect(ctx->resv_valid && ctx->resv_ea == ea &&
+                             spu_line_eq128(mem, ctx->resv_line), 1)) {
+            if (__builtin_expect(diag, 0)) {
                 extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
                 spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC");
             }
-            memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
+            spu_line_copy128(mem, ls);                 /* commit local store */
             ctx->resv_valid = 0;
-            spu_coh_live_end(ctx);                     /* release own count before notify so uncontended PUTLLC skips holder walk */
-            if (__builtin_expect(spu_atomic_diag_any(), 0)) {
-                static int s_w = -1;
-                if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-                if (s_w) { static unsigned long long n;
-                    if ((++n % 100000) == 1) {
-                        uint32_t w[8] = {0,0,0,0,0,0,0,0};
-                        for (int _i = 0; _i < 8; _i++) {
-                            uint32_t t = 0;
-                            memcpy(&t, (const unsigned char*)ctx->ls + ((lsa + _i*4) & SPU_LS_MASK), 4);
-                            w[_i] = __builtin_bswap32(t);
-                        }
-                        fprintf(stderr, "[putllc-ok] %llu: img=%d ctx=%p ea=0x%08X"
-                                        " line=%08X %08X %08X %08X %08X %08X %08X %08X\n",
-                                n, ctx->image_id, (void*)ctx, ea,
-                                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); } }
-            }
-            spu_coh_notify_write(ea);
+            int fenced = spu_coh_live_end_fenced(ctx); /* release own count with seq_cst before notify */
+            if (__builtin_expect(diag, 0))
+                spu_mfc_atomic_diag_putllc_ok(ctx, ea, lsa);
+            if (fenced) spu_coh_notify_write_fenced(ea);
+            else        spu_coh_notify_write(ea);
             ctx->atomic_stat = 0;                      /* PUTLLC_SUCCESS */
         } else {
             ctx->atomic_stat = 1;                      /* PUTLLC_FAILURE -> retry */
-            if (__builtin_expect(spu_atomic_diag_any(), 0)) {
-                static int s_w = -1;
-                if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-                if (s_w) {
-                    static unsigned long long n_noresv, n_ea, n_line;
-                    if (!ctx->resv_valid)            n_noresv++;
-                    else if (ctx->resv_ea != ea)     n_ea++;
-                    else                             n_line++;
-                    static unsigned long long total;
-                    if ((++total % 500000) == 0) {
-                        fprintf(stderr, "[putllc-why] %llu fails: no-reservation=%llu"
-                                        " ea-mismatch=%llu line-changed=%llu"
-                                        " (last ea=0x%08X img=%d resv_ea=0x%08X"
-                                        " getllar=%llu)\n",
-                                total, n_noresv, n_ea, n_line, ea, ctx->image_id,
-                                ctx->resv_ea, (unsigned long long)ctx->dbg_getllar);
-                        fflush(stderr);
-                    }
-                }
-            }
+            if (__builtin_expect(diag, 0))
+                spu_mfc_atomic_diag_putllc_fail(ctx, ea);
+            ctx->resv_valid = 0;
+            spu_coh_live_end(ctx);
         }
-        if (__builtin_expect(spu_atomic_diag_any(), 0)) {
-            extern uint32_t g_barrier_sync_watch;
-            uint32_t b = g_barrier_sync_watch;
-            if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
-                static int _n = 0;
-                if (PS3_LOG_FIRST(_n, 96) && ctx->atomic_stat == 0) {
-                    uint32_t sn = ((uint32_t)ctx->ls[0x1C8]<<24)|((uint32_t)ctx->ls[0x1C9]<<16)|
-                                  ((uint32_t)ctx->ls[0x1CA]<<8)|ctx->ls[0x1CB];
-                    extern uint8_t* vm_base;
-                    const uint8_t* r = vm_base + b + 0x70;
-                    fprintf(stderr, "[sync-atomic] PUTLLC-OK spuNum=%u ea=+0x%X lanes@row3={%u %u %u %u %u %u %u}\n",
-                            sn, ea - b,
-                            (r[2]<<8)|r[3],(r[4]<<8)|r[5],(r[6]<<8)|r[7],(r[8]<<8)|r[9],
-                            (r[10]<<8)|r[11],(r[12]<<8)|r[13],(r[14]<<8)|r[15]);
-                }
-            }
-            static int s_v = -1; static uint32_t s_vl;
-            if (s_v < 0) { const char* e = getenv("SPU_ATOM_EA");
-                           s_vl = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_v = s_vl ? 1 : 0; }
-            if (s_v && (ea & ~127u) == s_vl)
-                fprintf(stderr, "[atom-ea] PUTLLC %s lr=0x%05X ea=0x%08X\n",
-                        ctx->atomic_stat ? "FAIL" : "OK",
-                        ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea);
-        }
-        ctx->resv_valid = 0;                           /* reservation consumed */
-        spu_coh_live_end(ctx);
+        if (__builtin_expect(diag, 0))
+            spu_mfc_atomic_diag_putllc_post(ctx, ea);
         spu_lockline_unlock_ea(ea);
-        if (ctx->atomic_stat == 0) {
+        if (__builtin_expect(ctx->atomic_stat == 0, 1)) {
             spu_taskset_line_committed_fast(ea & ~127u);
             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
         }
@@ -1012,18 +1058,13 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
     case MFC_PUTLLUC_CMD:
     case MFC_PUTQLLUC_CMD:
         spu_lockline_lock_ea(ea);
-        if (__builtin_expect(spu_atomic_diag_any(), 0)) {
+        if (__builtin_expect(diag, 0)) {
             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
             spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC");
         }
-        memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
-        /* Unconditional, so it invalidates EVERY reservation on the line --
-         * this SPU's included, which is why the notify runs before the
-         * bookkeeping below rather than after it. A peer left holding a
-         * reservation here would commit a PUTLLC against a snapshot this store
-         * has already overwritten. */
+        spu_line_copy128(mem, ls);                     /* unconditional store */
         spu_coh_notify_write(ea);
-        ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+        ctx->resv_valid = 0; ctx->atomic_stat = 2;     /* PUTLLUC complete */
         spu_coh_live_end(ctx);
         spu_lockline_unlock_ea(ea);
         spu_taskset_line_committed_fast(ea & ~127u);
@@ -1054,16 +1095,8 @@ static int channel_is_mfc(uint32_t ch)
  * ===========================================================================*/
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
-    /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
-     * worker that never issues an MFC command is either not being handed its
-     * work descriptor or is waiting on a channel we never satisfy; the channel
-     * mix distinguishes those. */
     { static int s_c = -1; if (__builtin_expect(s_c < 0, 0)) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
-      if (__builtin_expect(s_c != 0, 0)) { static unsigned long long w[128]; static unsigned long long n;
-          w[channel & 127]++;
-          if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
-              for (int i = 0; i < 128; i++) if (w[i])
-                  fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
+      if (__builtin_expect(s_c != 0, 0)) spu_wrch_hist(channel, s_c); }
     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
 
     /* The MFC parameter channels only latch a value in the context (see
