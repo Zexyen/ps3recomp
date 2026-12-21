@@ -18,6 +18,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -270,8 +273,50 @@ VMX_INL float vmx_minf(float x, float y) {
     if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
     return x < y ? x : y;
 }
+#if defined(__AVX2__) && defined(__FMA__)
+VMX_INL __m128i vmx__xld(const void* p) {
+    return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
+                            _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+}
+VMX_INL void vmx__xst(void* p, __m128i v) {
+    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(v,
+                            _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
+}
+VMX_INL __m128i vmx__xflush(__m128i x) {
+    const __m128i isz = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    return _mm_andnot_si128(_mm_and_si128(isz, _mm_set1_epi32(0x7FFFFFFF)), x);
+}
+VMX_INL __m128i vmx__xfix(__m128i r) {
+    const __m128i nan = _mm_cmpgt_epi32(_mm_and_si128(r, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7F800000));
+    return _mm_blendv_epi8(r, _mm_set1_epi32(0x7FC00000), nan);
+}
+VMX_INL __m128i vmx__xvnan2(__m128i r, __m128i a, __m128i b) {
+    const __m128i abs_m = _mm_set1_epi32(0x7FFFFFFF), inf = _mm_set1_epi32(0x7F800000), q = _mm_set1_epi32(0x7FC00000);
+    __m128i res = _mm_blendv_epi8(r, q, _mm_cmpgt_epi32(_mm_and_si128(r, abs_m), inf));
+    res = _mm_blendv_epi8(res, _mm_or_si128(b, q), _mm_cmpgt_epi32(_mm_and_si128(b, abs_m), inf));
+    res = _mm_blendv_epi8(res, _mm_or_si128(a, q), _mm_cmpgt_epi32(_mm_and_si128(a, abs_m), inf));
+    return res;
+}
+VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    __m128i a = vmx__xld(a_), b = vmx__xld(b_);
+    if (vscr & VMX_NJ) { a = vmx__xflush(a); b = vmx__xflush(b); }
+    __m128i r = _mm_castps_si128(_mm_add_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)));
+    r = vmx__xvnan2(r, a, b);
+    if (vscr & VMX_NJ) r = vmx__xflush(r);
+    vmx__xst(d_, r);
+}
+VMX_INL void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    __m128i a = vmx__xld(a_), b = vmx__xld(b_);
+    if (vscr & VMX_NJ) { a = vmx__xflush(a); b = vmx__xflush(b); }
+    __m128i r = _mm_castps_si128(_mm_sub_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)));
+    r = vmx__xvnan2(r, a, b);
+    if (vscr & VMX_NJ) r = vmx__xflush(r);
+    vmx__xst(d_, r);
+}
+#else
 VMX_FBIN(vmx_vaddfp, vmx_f(x) + vmx_f(y), 1)
 VMX_FBIN(vmx_vsubfp, vmx_f(x) - vmx_f(y), 1)
+#endif
 VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
 VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
 
@@ -296,6 +341,25 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
     return fmaf(x, z, y);
 #endif
 }
+#if defined(__AVX2__) && defined(__FMA__)
+VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+    __m128i a = vmx__xld(a_), b = vmx__xld(b_), c = vmx__xld(c_);
+    if (vscr & VMX_NJ) { a = vmx__xflush(a); b = vmx__xflush(b); c = vmx__xflush(c); }
+    __m128i r = _mm_castps_si128(_mm_fmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(c), _mm_castsi128_ps(b)));
+    r = vmx__xfix(r);
+    if (vscr & VMX_NJ) r = vmx__xflush(r);
+    vmx__xst(d_, r);
+}
+VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+    __m128i a = vmx__xld(a_), b = vmx__xld(b_), c = vmx__xld(c_);
+    if (vscr & VMX_NJ) { a = vmx__xflush(a); b = vmx__xflush(b); c = vmx__xflush(c); }
+    __m128i r = _mm_xor_si128(_mm_castps_si128(_mm_fmsub_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(c), _mm_castsi128_ps(b))),
+                              _mm_set1_epi32((int)0x80000000u));
+    r = vmx__xfix(r);
+    if (vscr & VMX_NJ) r = vmx__xflush(r);
+    vmx__xst(d_, r);
+}
+#else
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
@@ -306,6 +370,7 @@ VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_
         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
         vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(-vmx_fmaf(x, z, -y))), vscr)); } VMX_OUT; }
+#endif
 
 #define VMX_FUN(name, expr, flush_in, nanmode) \
 VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; \

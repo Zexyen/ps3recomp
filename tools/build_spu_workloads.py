@@ -131,6 +131,8 @@ def main():
                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks from one "
                          "call target to the next becomes one C function, so branches "
                          "inside it are gotos instead of trampoline round trips")
+    ap.add_argument("--const-rodata", action="store_true",
+                    help="Pass --const-rodata to spu_lifter.py to fold read-only lqa/lqr loads")
     ap.add_argument("--return-entries", action="append", default=[], metavar="IMAGE",
                     help="Pass --return-entries --merge-chunks to spu_lifter.py for IMAGE "
                          "(discovered content name or 'ALL') -- needed for FMOD mixers "
@@ -177,9 +179,11 @@ def main():
                    "--symbol-prefix", prefix, "-o", outdir]
             if img in extra_funcs:
                 cmd += ["--extra-funcs", extra_funcs[img]]
+                print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
             if args.merge_chunks:
                 cmd += ["--merge-chunks"]
-                print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
+            if args.const_rodata:
+                cmd += ["--const-rodata"]
             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
             if subprocess.run(cmd).returncode != 0:
                 sys.exit(f"[build_spu_workloads] lift FAILED for {img}")

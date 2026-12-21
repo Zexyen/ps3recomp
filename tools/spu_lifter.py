@@ -47,6 +47,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 from dataclasses import dataclass, field
 
@@ -520,6 +521,14 @@ class SPULifter:
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
         self.trace = trace
+        self.ro_data: bytes = b""
+        self.ro_base: int = 0
+        self.ro_ranges: list[tuple[int, int]] = []
+        self.ro_written: set[int] = set()
+        self.ro_folded: int = 0
+        self.ro_prop_uses: int = 0
+        self._cur_const = None
+        self.leaf_clobbers: dict[int, set[int]] = {}
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -571,10 +580,10 @@ class SPULifter:
         # for its interrupt handler (DMA-list stall-and-notify) never wakes. So
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
+        body_insns = [i for i in insns if start <= i.addr < end]
+        const_map = self._compute_const_map(body_insns, start, end, internal | merged_starts) if (not self.reloc and self.ro_ranges) else None
         last_insn = None
-        for insn in insns:
-            if insn.addr < start or insn.addr >= end:
-                continue
+        for insn in body_insns:
             if insn.addr in internal or insn.addr in merged_starts:
                 func.body_lines.append(f"loc_{insn.addr:08X}:")
             if insn.addr in merged_starts:
@@ -582,7 +591,9 @@ class SPULifter:
                     f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
                     f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
+            self._cur_const = const_map.get(insn.addr) if const_map is not None else None
             c = self._translate(insn, func)
+            self._cur_const = None
             if c:
                 if self.trace:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
@@ -626,6 +637,236 @@ class SPULifter:
 
         self.functions.append(func)
         return func
+
+    def _ro_load_const(self, addr: int):
+        a = addr & 0x3FFF0
+        if a in self.ro_written:
+            return None
+        for lo, hi in self.ro_ranges:
+            if lo <= a and a + 16 <= hi:
+                off = a - self.ro_base
+                if 0 <= off and off + 16 <= len(self.ro_data):
+                    return struct.unpack_from(">4I", self.ro_data, off)
+        return None
+
+    def _compute_const_map(self, body_insns: list[SPUInstruction], start: int, end: int, labels: set[int]):
+        """Forward constant propagation for 128-bit GPR values within one lifted function."""
+        if not body_insns:
+            return {}
+        _TOP = object()
+        _CALLS = {"brsl", "brasl", "bisl", "bisled"}
+        _TERMS = {"br", "bra", "bi", "iret", "stop", "stopd"}
+        _CONDBR = {"brz", "brnz", "brhz", "brhnz", "biz", "binz", "bihz", "bihnz"}
+
+        addr_to_idx = {ins.addr: i for i, ins in enumerate(body_insns)}
+        bb_starts = {0}
+        for i, ins in enumerate(body_insns):
+            if ins.addr in labels:
+                bb_starts.add(i)
+            if ins.mnemonic in _TERMS or ins.mnemonic in _CONDBR or ins.mnemonic in _CALLS:
+                if i + 1 < len(body_insns):
+                    bb_starts.add(i + 1)
+        starts_sorted = sorted(bb_starts)
+        bb_of_idx = {}
+        blocks = []
+        for bi, sidx in enumerate(starts_sorted):
+            eidx = starts_sorted[bi + 1] if bi + 1 < len(starts_sorted) else len(body_insns)
+            blocks.append((sidx, eidx))
+            bb_of_idx[sidx] = bi
+
+        def _eval_insn(ins: SPUInstruction, st: list):
+            mn = ins.mnemonic
+            if mn in _CALLS:
+                tgt = self._branch_target(ins) if mn in ("brsl", "brasl") else None
+                clob = self.leaf_clobbers.get(tgt) if tgt is not None else None
+                if clob is not None:
+                    for r in clob:
+                        st[r] = _TOP
+                    st[ins.raw & 0x7F] = _TOP
+                else:
+                    for k in range(128):
+                        st[k] = _TOP
+                return
+            if mn in _NO_RT_WRITE:
+                return
+            ops = [x.strip() for x in ins.operands.split(",") if x.strip()]
+            if not ops:
+                return
+            try:
+                rt = int(ops[0].lstrip("$r")) if ops[0].startswith("$r") else (ins.raw & 0x7F)
+            except ValueError:
+                rt = ins.raw & 0x7F
+            if rt < 0 or rt >= 128:
+                return
+
+            def _get(op):
+                if op.startswith("$r"):
+                    r = int(op[2:])
+                    v = st[r]
+                    return v if isinstance(v, tuple) else None
+                return None
+
+            def _val(op):
+                if op.startswith("$r"):
+                    return int(op[2:])
+                return int(op.lstrip("$"), 0)
+
+            res = _TOP
+            try:
+                if mn in ("lqa", "lqr") and len(ops) >= 2:
+                    c = self._ro_load_const(int(ops[1].lstrip("$"), 0))
+                    if c is not None:
+                        res = c
+                elif mn == "il" and len(ops) >= 2:
+                    v = int(ops[1].lstrip("$"), 0) & 0xFFFFFFFF
+                    res = (v, v, v, v)
+                elif mn == "ila" and len(ops) >= 2:
+                    v = int(ops[1].lstrip("$"), 0) & 0x3FFFF
+                    res = (v, v, v, v)
+                elif mn == "ilh" and len(ops) >= 2:
+                    h = int(ops[1].lstrip("$"), 0) & 0xFFFF
+                    v = (h << 16) | h
+                    res = (v, v, v, v)
+                elif mn == "ilhu" and len(ops) >= 2:
+                    v = (int(ops[1].lstrip("$"), 0) & 0xFFFF) << 16
+                    res = (v, v, v, v)
+                elif mn == "iohl" and len(ops) >= 2:
+                    cur = st[rt]
+                    if isinstance(cur, tuple):
+                        u = int(ops[1].lstrip("$"), 0) & 0xFFFF
+                        res = tuple(w | u for w in cur)
+                elif mn == "fsmbi" and len(ops) >= 2:
+                    v = int(ops[1].lstrip("$"), 0) & 0xFFFF
+                    bs = bytes(0xFF if ((v >> (15 - k)) & 1) else 0 for k in range(16))
+                    res = struct.unpack(">4I", bs)
+                elif mn == "ori" and len(ops) >= 3:
+                    a = _get(ops[1])
+                    if a is not None:
+                        m = int(ops[2].lstrip("$"), 0) & 0xFFFFFFFF
+                        res = tuple(w | m for w in a)
+                elif mn == "andi" and len(ops) >= 3:
+                    a = _get(ops[1])
+                    if a is not None:
+                        m = int(ops[2].lstrip("$"), 0) & 0xFFFFFFFF
+                        res = tuple(w & m for w in a)
+                elif mn == "xori" and len(ops) >= 3:
+                    a = _get(ops[1])
+                    if a is not None:
+                        m = int(ops[2].lstrip("$"), 0) & 0xFFFFFFFF
+                        res = tuple(w ^ m for w in a)
+                elif mn in ("orbi", "xorbi", "andbi") and len(ops) >= 3:
+                    a = _get(ops[1])
+                    if a is not None:
+                        b = int(ops[2].lstrip("$"), 0) & 0xFF
+                        m = b * 0x01010101
+                        if mn == "orbi":
+                            res = tuple(w | m for w in a)
+                        elif mn == "xorbi":
+                            res = tuple(w ^ m for w in a)
+                        else:
+                            res = tuple(w & m for w in a)
+                elif mn == "rotqbyi" and len(ops) >= 3:
+                    a = _get(ops[1])
+                    if a is not None:
+                        sh = _val(ops[2]) & 0xF
+                        bs = struct.pack(">4I", *a)
+                        res = struct.unpack(">4I", bs[sh:] + bs[:sh])
+                elif mn == "shlqbyi" and len(ops) >= 3:
+                    a = _get(ops[1])
+                    if a is not None:
+                        sh = _val(ops[2]) & 0x1F
+                        if sh >= 16:
+                            res = (0, 0, 0, 0)
+                        else:
+                            bs = struct.pack(">4I", *a)
+                            res = struct.unpack(">4I", bs[sh:] + b"\x00" * sh)
+                elif mn == "xor" and len(ops) >= 3:
+                    if ops[1] == ops[2]:
+                        res = (0, 0, 0, 0)
+                    else:
+                        a, b = _get(ops[1]), _get(ops[2])
+                        if a is not None and b is not None:
+                            res = tuple(x ^ y for x, y in zip(a, b))
+                elif mn in ("or", "and", "andc", "nor", "nand", "eqv") and len(ops) >= 3:
+                    a, b = _get(ops[1]), _get(ops[2])
+                    if a is not None and b is not None:
+                        if mn == "or":     res = tuple(x | y for x, y in zip(a, b))
+                        elif mn == "and":  res = tuple(x & y for x, y in zip(a, b))
+                        elif mn == "andc": res = tuple(x & (~y & 0xFFFFFFFF) for x, y in zip(a, b))
+                        elif mn == "nor":  res = tuple((~(x | y)) & 0xFFFFFFFF for x, y in zip(a, b))
+                        elif mn == "nand": res = tuple((~(x & y)) & 0xFFFFFFFF for x, y in zip(a, b))
+                        elif mn == "eqv":  res = tuple((~(x ^ y)) & 0xFFFFFFFF for x, y in zip(a, b))
+                elif mn == "selb" and len(ops) >= 4:
+                    a, b, c = _get(ops[1]), _get(ops[2]), _get(ops[3])
+                    if a is not None and b is not None and c is not None:
+                        res = tuple(((x & ~z) | (y & z)) & 0xFFFFFFFF for x, y, z in zip(a, b, c))
+                elif mn == "shufb" and len(ops) >= 4:
+                    a, b, c = _get(ops[1]), _get(ops[2]), _get(ops[3])
+                    if a is not None and b is not None and c is not None:
+                        cat = struct.pack(">4I", *a) + struct.pack(">4I", *b)
+                        cb = struct.pack(">4I", *c)
+                        out = bytearray(16)
+                        for k in range(16):
+                            s = cb[k]
+                            if (s & 0xE0) == 0xE0:   out[k] = 0x80
+                            elif (s & 0xC0) == 0xC0: out[k] = 0xFF
+                            elif (s & 0xC0) == 0x80: out[k] = 0x00
+                            else:                    out[k] = cat[s & 0x1F]
+                        res = struct.unpack(">4I", bytes(out))
+            except (ValueError, IndexError):
+                res = _TOP
+            st[rt] = res
+
+        succs = [[] for _ in blocks]
+        for bi, (sidx, eidx) in enumerate(blocks):
+            last = body_insns[eidx - 1]
+            mn = last.mnemonic
+            if mn not in _TERMS:
+                if bi + 1 < len(blocks):
+                    succs[bi].append(bi + 1)
+            if mn in ("br", "bra") or mn in ("brz", "brnz", "brhz", "brhnz"):
+                tgt = self._branch_target(last)
+                if tgt is not None and tgt in addr_to_idx:
+                    ti = addr_to_idx[tgt]
+                    if ti in bb_of_idx:
+                        succs[bi].append(bb_of_idx[ti])
+
+        in_st = [None for _ in blocks]
+        in_st[0] = [_TOP] * 128
+        work = [0]
+        in_work = {0}
+        while work:
+            bi = work.pop(0)
+            in_work.discard(bi)
+            st = list(in_st[bi])
+            sidx, eidx = blocks[bi]
+            for i in range(sidx, eidx):
+                _eval_insn(body_insns[i], st)
+            for nb in succs[bi]:
+                dst = in_st[nb]
+                if dst is None:
+                    in_st[nb] = list(st)
+                    if nb not in in_work:
+                        work.append(nb); in_work.add(nb)
+                else:
+                    changed = False
+                    for r in range(128):
+                        if dst[r] is not _TOP and dst[r] != st[r]:
+                            dst[r] = _TOP
+                            changed = True
+                    if changed and nb not in in_work:
+                        work.append(nb); in_work.add(nb)
+
+        cmap = {}
+        for bi, (sidx, eidx) in enumerate(blocks):
+            if in_st[bi] is None:
+                continue
+            st = list(in_st[bi])
+            for i in range(sidx, eidx):
+                ins = body_insns[i]
+                cmap[ins.addr] = tuple(st)
+                _eval_insn(ins, st)
+        return cmap
 
     def _pc(self, a: int) -> str:
         """A local-store address derived from the code's own placement: a constant, or
@@ -676,6 +917,14 @@ class SPULifter:
         def ra(): return _reg(ops[1])
         def rb(): return _reg(ops[2])
         def g(i): return f"ctx->gpr[{i}]"
+        def gs(i):
+            cc = self._cur_const
+            if cc is not None:
+                v = cc[int(i)]
+                if isinstance(v, tuple):
+                    self.ro_prop_uses += 1
+                    return f"spu_const128(0x{v[0]:08X}u, 0x{v[1]:08X}u, 0x{v[2]:08X}u, 0x{v[3]:08X}u)"
+            return f"ctx->gpr[{i}]"
 
         # ---- nop / sync / stop ----
         if mn in ("nop", "lnop"):
@@ -829,7 +1078,7 @@ class SPULifter:
             "cwx": "spu_cwx", "cdx": "spu_cdx",
         }
         if mn in rr_bin:
-            return f"{g(rt())} = {rr_bin[mn]}({g(ra())}, {g(rb())});"
+            return f"{g(rt())} = {rr_bin[mn]}({gs(ra())}, {gs(rb())});"
 
         # ---- unary (register) ----
         rr_un = {
@@ -900,13 +1149,13 @@ class SPULifter:
         # ---- select / shuffle (RRR: rt, ra, rb, rc) ----
         if mn == "selb":
             rc = _reg(ops[3])
-            return f"{g(rt())} = spu_selb({g(ra())}, {g(rb())}, {g(rc)});"
+            return f"{g(rt())} = spu_selb({gs(ra())}, {gs(rb())}, {gs(rc)});"
         if mn == "shufb":
             rc = _reg(ops[3])
-            return f"{g(rt())} = spu_shufb({g(ra())}, {g(rb())}, {g(rc)});"
+            return f"{g(rt())} = spu_shufb({gs(ra())}, {gs(rb())}, {gs(rc)});"
         if mn in ("fma", "fms", "fnms", "mpya"):
             rc = _reg(ops[3])
-            return f"{g(rt())} = spu_{mn}({g(ra())}, {g(rb())}, {g(rc)});"
+            return f"{g(rt())} = spu_{mn}({gs(ra())}, {gs(rb())}, {gs(rc)});"
         # sfx: extended subtract — RT is also a source (carry-in = low bit of old RT).
         if mn == "sfx":
             return f"{g(rt())} = spu_sfx({g(ra())}, {g(rb())}, {g(rt())});"
@@ -931,6 +1180,17 @@ class SPULifter:
                 return f"spu_ls_write128(ctx, {g(base)}._u32[0] + {disp}, {g(rt())});"
         if mn in ("lqa", "lqr"):
             # lqr's address is pc-relative (the disassembler gives it absolute): under --reloc it moves with the code
+            if not self.reloc and self.ro_ranges:
+                raw_a = int(_imm(ops[1]), 0) & 0x3FFF0
+                if raw_a not in self.ro_written:
+                    for lo, hi in self.ro_ranges:
+                        if lo <= raw_a and raw_a + 16 <= hi:
+                            off = raw_a - self.ro_base
+                            if 0 <= off and off + 16 <= len(self.ro_data):
+                                w0, w1, w2, w3 = struct.unpack_from(">4I", self.ro_data, off)
+                                self.ro_folded += 1
+                                return (f"{g(rt())} = spu_const128("
+                                        f"0x{w0:08X}u, 0x{w1:08X}u, 0x{w2:08X}u, 0x{w3:08X}u);")
             a = self._pc(int(_imm(ops[1]), 0)) if mn == "lqr" and self.reloc else _imm(ops[1])
             return f"{g(rt())} = spu_ls_read128(ctx, {a});"
         if mn in ("stqa", "stqr"):
@@ -1263,6 +1523,11 @@ def main() -> None:
                         "by trampolines. Every chunk is still emitted and "
                         "registered on its own for indirect entry, so this only "
                         "changes speed, not which code can be reached.")
+    p.add_argument("--const-rodata", action="store_true",
+                   help="Fold lqa/lqr loads from verified read-only image sections "
+                        "(non-writable ELF PT_LOAD or JOBCRT Ver13 .rodata) into "
+                        "spu_const128() immediates so the C compiler can constant-fold "
+                        "shufb masks and float constants.")
     p.add_argument("--reloc", action="store_true",
                    help="Position-independent code the title places at a different LS "
                         "address per load: lift once at --base, and offset every "
@@ -1394,6 +1659,42 @@ def main() -> None:
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
     lifter.reloc = args.reloc
+    if args.const_rodata and not args.reloc:
+        written = set()
+        for ins in insns:
+            if ins.mnemonic in ("stqa", "stqr"):
+                parts = [x.strip() for x in ins.operands.split(",") if x.strip()]
+                if len(parts) >= 2:
+                    try:
+                        written.add(int(parts[1].lstrip("$"), 0) & 0x3FFF0)
+                    except ValueError:
+                        pass
+        ro_ranges: list[tuple[int, int]] = []
+        if base == 0 and len(data) >= 0x50 and data[0x30:0x3C] == b"JOBCRT Ver13":
+            code_end = struct.unpack_from(">I", data, 0x40)[0]
+            hi = min(code_end, len(data))
+            for wa in written:
+                if 0x220 <= wa < hi:
+                    hi = wa
+            if hi > 0x220:
+                ro_ranges.append((0x220, hi))
+        elif args.auto_functions and len(elf_buf) >= 52 and elf_buf[:5] == b"\x7fELF\x01":
+            e_phoff = struct.unpack_from(">I", elf_buf, 28)[0]
+            e_phentsize, e_phnum = struct.unpack_from(">HH", elf_buf, 42)
+            for i in range(e_phnum):
+                po = e_phoff + i * e_phentsize
+                if po + 32 > len(elf_buf):
+                    break
+                p_type, _p_off, p_va, _p_pa, p_fsz, _p_msz, p_flg, _p_al = struct.unpack_from(">8I", elf_buf, po)
+                if p_type == 1 and p_fsz > 0 and (p_flg & 2) == 0:
+                    lo = max(p_va, base, 0x220)
+                    hi = min(p_va + p_fsz, base + len(data))
+                    if hi > lo:
+                        ro_ranges.append((lo, hi))
+        lifter.ro_data = data
+        lifter.ro_base = base
+        lifter.ro_ranges = ro_ranges
+        lifter.ro_written = written
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
@@ -1424,8 +1725,41 @@ def main() -> None:
                                     entry_points=seeds)
         print(f"  {len(groups)} merged function group(s) "
               f"(--merge-chunks, max {args.max_group_insns} insns)")
+    if args.const_rodata and not args.reloc:
+        # Compute exact clobber sets for statically proven leaf functions so
+        # constant propagation preserves untouched registers across leaf brsl calls.
+        _LCALLS = {"brsl", "brasl", "bisl", "bisled"}
+        _LTERMS = {"br", "bra", "bi", "iret", "stop", "stopd"}
+        _LDIRBR = {"br", "bra", "brz", "brnz", "brhz", "brhnz"}
+        _LINDBR = {"bi", "biz", "binz", "bihz", "bihnz"}
+        for s, e in bounds:
+            ge = groups.get(s, e)
+            fn_i = [i for i in insns if s <= i.addr < ge]
+            if not fn_i or fn_i[-1].mnemonic not in _LTERMS:
+                continue
+            is_leaf = True
+            clob: set[int] = set()
+            for i in fn_i:
+                m = i.mnemonic
+                if m in _LCALLS or m == "iret":
+                    is_leaf = False; break
+                if m in _LDIRBR:
+                    t = lifter._branch_target(i)
+                    if t is None or not (s <= t < ge):
+                        is_leaf = False; break
+                elif m in _LINDBR:
+                    treg = _bi_target_reg(i)
+                    if not ((treg == "0" and i.addr not in lifter.bi_r0_jump)
+                            or i.addr in lifter.link_return):
+                        is_leaf = False; break
+                if m not in _NO_RT_WRITE:
+                    clob.add(i.raw & 0x7F)
+            if is_leaf:
+                lifter.leaf_clobbers[s] = clob
     for s, e in bounds:
         lifter.lift_function(insns, s, groups.get(s, e))
+    if lifter.ro_folded or lifter.ro_prop_uses:
+        print(f"  {lifter.ro_folded} .rodata lqa/lqr load(s) folded, {lifter.ro_prop_uses} constant operand(s) propagated (--const-rodata)")
 
     os.makedirs(args.output, exist_ok=True)
     hp = os.path.join(args.output, args.header_name)
