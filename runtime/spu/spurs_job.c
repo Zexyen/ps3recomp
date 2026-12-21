@@ -334,7 +334,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * it is 0 -- so the job never runs and never clears its completion
      * counter. Hand it the free 16 bytes after the context (zeroed); the crt
      * only stashes the pointer and clears the field again. */
-    uint32_t jm_iface = memcmp(ls + 0x30, "JOBCRT Ver13", 12) == 0 ? ctx_ls + 0x30 : 0;
+    uint32_t jm_iface = (memcmp(ls + 0x30, "JOBCRT Ver", 10) == 0 &&
+                         ls[0x3A] >= '1' && ls[0x3A] <= '9') ? ctx_ls + 0x30 : 0;
     /* The same crt also reads the SPURS kernel context with ABSOLUTE loads
      * (lqa): spuNum at 0x1C8 (cellSpursGetCurrentSpuId), the trace buffer at
      * 0x210, a trace-enable byte at 0x175. On hardware the kernel owns
@@ -475,7 +476,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     const uint64_t pt2 = prof ? spurs_prof_now_ns() : 0;
 
     if (verify_ro && size_bin > 0x400u &&
-        memcmp(vm_base + ea_bin + 0x30u, "JOBCRT Ver13", 12) == 0) {
+        memcmp(vm_base + ea_bin + 0x30u, "JOBCRT Ver", 10) == 0 &&
+        vm_base[ea_bin + 0x3Au] >= '1' && vm_base[ea_bin + 0x3Au] <= '9') {
         uint32_t code_end = g32(ea_bin + 0x40u);
         uint32_t ro_hi = (code_end > 0x260u && code_end <= size_bin)
                        ? ((code_end - 0x40u) & ~15u) : 0u;

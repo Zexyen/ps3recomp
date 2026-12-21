@@ -1670,7 +1670,9 @@ def main() -> None:
                     except ValueError:
                         pass
         ro_ranges: list[tuple[int, int]] = []
-        if base == 0 and len(data) >= 0x50 and data[0x30:0x3C] == b"JOBCRT Ver13":
+        if (base == 0 and len(data) >= 0x50 and
+                data[0x30:0x3A] == b"JOBCRT Ver" and
+                data[0x3A:0x3C].isdigit()):
             code_end = struct.unpack_from(">I", data, 0x40)[0]
             hi = min(code_end, len(data))
             for wa in written:

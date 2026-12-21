@@ -135,9 +135,10 @@ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
     while (n < levels) {
         rsx_tex_level* lv = &out[n];
         lv->w = mw; lv->h = mh; lv->offset = off;
-        /* Only level 0 has a pitch register; the rest are packed at their own
-         * width, as the live draw engine's texture_source_span walks them. */
-        rsx_texture_layout_pitched(rsx_fmt, mw, mh, n == 0 ? pitch : 0, &lv->tl);
+        /* On RSX, a linear texture (LN bit 0x20 set) keeps the same row pitch
+         * across every mip level (e.g. 32x32->16x16->8x8 linear cubemaps);
+         * swizzled and compressed textures ignore pitch inside _pitched(). */
+        rsx_texture_layout_pitched(rsx_fmt, mw, mh, pitch, &lv->tl);
         off += lv->tl.face_bytes;
         n++;
         if (mw == 1 && mh == 1) break;   /* no level below 1x1 */

@@ -966,6 +966,8 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     u32 callback_userdata = (u32)(uintptr_t)userdata;
     cbResult.result = dispatch_func_stat_full((uint32_t)(uintptr_t)funcStat, is_new,
                          dirName, &callback_userdata, &statGet, &statSet);
+    extern s32 g_cellSaveData_last_stat_cb_result;
+    g_cellSaveData_last_stat_cb_result = cbResult.result;
 
     if (cbResult.result < 0) {
         printf("[cellSaveData] stat callback returned error %d\n", cbResult.result);
@@ -1019,6 +1021,8 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
+
+s32 g_cellSaveData_last_stat_cb_result = 0;
 
 s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
                            CellSaveDataSetBuf* setBuf,

@@ -1111,7 +1111,8 @@ static u32 eng_surface_get_ex(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
     s->feedback_pass = 0;
-    if (s->handle && s->location == 1u && s->guest_dirty)
+    if (s->handle && s->guest_dirty &&
+        (s->location == 1u || (s->w <= 256u && s->h <= 256u)))
         eng_surface_to_guest(slot);
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset;
@@ -2089,15 +2090,17 @@ static int eng_format_reinterprets_rgba8(u32 base_fmt)
     }
 }
 
-/* Store a colour surface into guest memory, A,R,G,B per pixel at its own
- * pitch. Returns 0 when it cannot, and the caller samples as before. */
+/* Store a colour surface into guest memory in its native RSX layout (A8R8G8B8
+ * or big-endian W16Z16Y16X16F) at its own pitch. Returns 0 when it cannot. */
 static int eng_surface_to_guest(u32 slot)
 {
     eng_surface* s = &g.surfaces[slot];
     if (!s->guest_dirty) return 1;
-    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || s->pitch < s->w * 4u || !g.be->readback)
+    const u32 bpp = eng_transfer_bpp(s->fmt);
+    if ((bpp != 4u && bpp != 8u) || s->pitch < s->w * bpp || !g.be->readback)
         return 0;
-    rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+    rsx_draw_engine_guest_read(s->location, s->offset, s->pitch,
+                               s->w * (bpp / 4u), s->h);
     s->guest_dirty = 0;
     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
     return 1;
@@ -3935,7 +3938,26 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
                                base_fmt == RSX_TEX_FMT_DXT23 ||
                                base_fmt == RSX_TEX_FMT_DXT45;
-        for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
+        if (t.cubemap && !compressed) {
+            /* A cubemap rendered face-by-face/mip-by-mip into 2D surfaces cannot
+             * bind a single 2D target; flush every dirty surface overlapping its
+             * 6-face byte span back to guest memory so eng_texture_slot() uploads
+             * the complete cubemap (e.g. Dantelion2 RGBM/FP16 IBL environment maps). */
+            const u32 cspan = eng_texture_span(t.format, t.width, t.height,
+                                               t.mipmaps, t.pitch, 1);
+            if (cspan) {
+                int flushed = 0;
+                for (u32 i = 0; i < g.n_surfaces; i++) {
+                    eng_surface* s = &g.surfaces[i];
+                    if (s->handle && s->guest_dirty && s->location == t.location &&
+                        s->offset >= t.offset && s->offset - t.offset < cspan) {
+                        if (eng_surface_to_guest(i)) flushed = 1;
+                    }
+                }
+                if (flushed) eng_textures_touch(t.location, t.offset, 1u);
+            }
+        }
+        for (u32 i = 0; i < g.n_surfaces && !compressed && !t.cubemap; i++) {
             if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
                 g.surfaces[i].offset != t.offset)
                 continue;
