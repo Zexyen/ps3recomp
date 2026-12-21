@@ -102,6 +102,27 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
  * point is not found, the grid is already applied, or the buffer is short. */
 int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy);
 
+/* WPOS on a resolution-scaled render target: physical SV_POSITION.xy runs over
+ * the scaled host extent while guest shaders expect WPOS in guest pixel units.
+ * Multiplies input.position.xy by float2(inv_sx, inv_sy) at the start of main
+ * (keeping continuous subpixel precision at the scaled resolution, and leaving
+ * z and w untouched for _rsx_inv_w). Must be applied after wpos_grid (so it
+ * runs before grid snapping) and before depth_bounds (so depth bounds still
+ * loads the physical depth copy). Returns 1 when patched, 0 when no-op
+ * (inv_sx == 1 && inv_sy == 1, or no WPOS read), or -1 on error without
+ * mutating hlsl. */
+int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, float inv_sx, float inv_sy);
+
+/* Unnormalized shadow helpers (_rsx_shadowN) normally divide coordinate.xy by
+ * GetDimensions(). When a depth target is resolution-scaled, GetDimensions()
+ * returns the physical extent while guest coordinates remain in guest texels.
+ * Replaces `coordinate.xy / size` with `coordinate.xy / float2(w, h)` inside
+ * each helper selected by mask so UV normalization uses guest texel size while
+ * 2x2 PCF filtering keeps physical texel resolution. Returns count patched, or
+ * -1 on overflow. */
+int rsx_fp_apply_shadow_unnorm_dims(char* hlsl, u32 capacity, u32 mask,
+                                    const u32 dim[][2]);
+
 /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a
  * half float and X32/W32Z32Y32X32 use a 32-bit float. */

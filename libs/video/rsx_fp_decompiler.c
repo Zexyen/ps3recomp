@@ -1911,6 +1911,64 @@ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy)
     return 1;
 }
 
+int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, float inv_sx, float inv_sy)
+{
+    static const char wpos_read[] = "_rsx_wpos(input.position)";
+    static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n",
+                                           "main(PSInput input) {\n" };
+    if (!hlsl || !capacity || !(inv_sx > 0.0f) || !(inv_sy > 0.0f)) return -1;
+    if (inv_sx == 1.0f && inv_sy == 1.0f) return 0;
+    size_t len = 0;
+    while (len < capacity && hlsl[len]) ++len;
+    if (len == capacity) return -1;
+    if (!strstr(hlsl, wpos_read)) return 0;
+    if (strstr(hlsl, "input.position.xy *= float2(")) return -1;
+    char* body = NULL;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0] && !body; ++i) {
+        char* at = strstr(hlsl, entries[i]);
+        if (at) body = at + strlen(entries[i]);
+    }
+    if (!body) return -1;
+    char line[128];
+    const int n = snprintf(line, sizeof line,
+        "    input.position.xy *= float2(%.9g, %.9g);\n",
+        (double)inv_sx, (double)inv_sy);
+    if (n < 0 || (size_t)n >= sizeof line || len + (size_t)n + 1 > capacity) return -1;
+    memmove(body + n, body, len - (size_t)(body - hlsl) + 1);
+    memcpy(body, line, (size_t)n);
+    return 1;
+}
+
+int rsx_fp_apply_shadow_unnorm_dims(char* hlsl, u32 capacity, u32 mask,
+                                    const u32 dim[][2])
+{
+    if (!hlsl || !capacity || !mask) return 0;
+    static const char needle[] = "    float2 uv = coordinate.xy / size;\n";
+    const size_t nlen = sizeof needle - 1;
+    int patched = 0;
+    for (u32 u = 0; u < 16u; ++u) {
+        if (!((mask >> u) & 1u) || !dim[u][0] || !dim[u][1]) continue;
+        char hdr[48];
+        snprintf(hdr, sizeof hdr, "float4 _rsx_shadow%u(float3 coordinate) {\n", u);
+        char* fn = strstr(hlsl, hdr);
+        if (!fn) continue;
+        char* end = strstr(fn, "\n}\n");
+        char* at = strstr(fn, needle);
+        if (!at || (end && at > end)) continue;
+        char repl[96];
+        const int rlen = snprintf(repl, sizeof repl,
+            "    float2 uv = coordinate.xy / float2(%.9g, %.9g);\n",
+            (double)dim[u][0], (double)dim[u][1]);
+        if (rlen < 0 || (size_t)rlen >= sizeof repl) return -1;
+        const size_t len = strlen(hlsl);
+        if (len - nlen + (size_t)rlen + 1 > capacity) return -1;
+        memmove(at + rlen, at + nlen, len - (size_t)(at - hlsl) - nlen + 1);
+        memcpy(at, repl, (size_t)rlen);
+        patched++;
+    }
+    return patched;
+}
+
 /* NV4097_SET_SHADER_PACKER accepts any nonzero value. Floating surfaces and
  * 32-bit exports bypass the integer framebuffer's RGB transfer function. */
 int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)

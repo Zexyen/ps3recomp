@@ -703,6 +703,59 @@ int main(void)
         check("txd_gamma_wrap", hlsl, "_rsx_gamma_input(");
     }
 
+    /* Resolution-scale WPOS helper + unnormalized shadow dimensions helper. */
+    {
+        u8 prog[16];
+        u32 nk = 0;
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(0) | END); /* MOV r0, WPOS */
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check_true("wpos_scale_1x_noop",
+                   rsx_fp_apply_wpos_scale(hlsl, sizeof hlsl, 1.0f, 1.0f) == 0 &&
+                   !strstr(hlsl, "input.position.xy *="));
+        check_true("wpos_scale_short_buf",
+                   rsx_fp_apply_wpos_scale(hlsl, (u32)strlen(hlsl) + 8, 0.5f, 0.5f) == -1 &&
+                   !strstr(hlsl, "input.position.xy *="));
+        check_true("wpos_scale_2x",
+                   rsx_fp_apply_wpos_scale(hlsl, sizeof hlsl, 0.5f, 0.5f) == 1);
+        check("wpos_scale_line", hlsl, "    input.position.xy *= float2(0.5, 0.5);\n");
+        check_true("wpos_scale_once",
+                   rsx_fp_apply_wpos_scale(hlsl, sizeof hlsl, 0.5f, 0.5f) == -1);
+
+        /* Ordering: depth_bounds runs first (physical), then wpos_scale, then wpos_grid. */
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check_true("wpos_order_grid", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 2, 1) == 1);
+        check_true("wpos_order_scale", rsx_fp_apply_wpos_scale(hlsl, sizeof hlsl, 0.5f, 0.5f) == 1);
+        check_true("wpos_order_dbz", rsx_fp_apply_depth_bounds(hlsl, sizeof hlsl, 15) == 1);
+        const char* p_dbz = strstr(hlsl, "_rsx_zs");
+        const char* p_scl = strstr(hlsl, "input.position.xy *= float2(0.5, 0.5);");
+        const char* p_grd = strstr(hlsl, "input.position.xy = floor(");
+        check_true("wpos_order_sequence", p_dbz && p_scl && p_grd && p_dbz < p_scl && p_scl < p_grd);
+
+        /* Program without WPOS read stays untouched. */
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END); /* MOV r0, COL0 */
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check_true("wpos_scale_no_wpos_noop",
+                   rsx_fp_apply_wpos_scale(hlsl, sizeof hlsl, 0.5f, 0.5f) == 0 &&
+                   !strstr(hlsl, "input.position.xy *="));
+
+        /* Unnormalized shadow helper uses guest dims for UV normalization while
+         * keeping GetDimensions() for physical 2x2 PCF taps. */
+        put_word(prog + 0, OPC(0x17) | OUTMASK_ALL | INSRC(4) | TEXU(0) | END);
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        rsx_fp_shadow_desc sd[16] = {{0}};
+        sd[0].enabled = 1; sd[0].func = 3; sd[0].linear = 1; sd[0].unnormalized = 1;
+        rsx_fp_decompile_buffered_shadow_ex(prog, sizeof prog, CTRL_32BIT, 0, sd, hlsl, sizeof hlsl, &nk);
+        u32 sdim[16][2] = {{0}};
+        sdim[0][0] = 512; sdim[0][1] = 512;
+        check_true("shadow_unnorm_dims_patched",
+                   rsx_fp_apply_shadow_unnorm_dims(hlsl, sizeof hlsl, 1u, (const u32 (*)[2])sdim) == 1);
+        check("shadow_unnorm_dims_uv", hlsl, "    float2 uv = coordinate.xy / float2(512, 512);\n");
+        check("shadow_unnorm_dims_pcf_kept", hlsl, "GetDimensions(width, height);");
+    }
+
     printf("\n===========================================\n");
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

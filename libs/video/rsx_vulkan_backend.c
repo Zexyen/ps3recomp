@@ -2126,26 +2126,27 @@ static void vk_swapchain_lost(void)
  * of the image is black (letterbox or pillarbox). */
 typedef struct { u32 x, y, w, h; } vk_rect;
 
-static vk_rect vk_window_fit(void)
+static vk_rect vk_window_fit_for(u32 src_w, u32 src_h)
 {
     const u32 dw = s_vk.sc_extent.width, dh = s_vk.sc_extent.height;
     vk_rect r = { 0, 0, dw, dh };
-    if (!s_vk.width || !s_vk.height) return r;
-    if ((u64)dw * s_vk.height > (u64)dh * s_vk.width) {
-        r.w = (u32)(((u64)dh * s_vk.width + s_vk.height / 2) / s_vk.height);
+    if (!src_w || !src_h) return r;
+    if ((u64)dw * src_h > (u64)dh * src_w) {
+        r.w = (u32)(((u64)dh * src_w + src_h / 2) / src_h);
         r.x = (dw - r.w) / 2;
     } else {
-        r.h = (u32)(((u64)dw * s_vk.height + s_vk.width / 2) / s_vk.width);
+        r.h = (u32)(((u64)dw * src_h + src_w / 2) / src_w);
         r.y = (dh - r.h) / 2;
     }
     return r;
 }
 
-/* Record the blit of the offscreen target into swapchain image `idx`
- * (letterboxed to the frame's aspect ratio), leaving it in PRESENT_SRC. */
-static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
+/* Record the blit of `src_img` (`src_w x src_h`, GENERAL) into swapchain image
+ * `idx` (letterboxed to the source's aspect ratio), leaving it in PRESENT_SRC. */
+static void vk_record_window_blit_from(VkCommandBuffer cb, u32 idx,
+                                       VkImage src_img, u32 src_w, u32 src_h)
 {
-    vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier_image_on(cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2155,7 +2156,7 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     };
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           0, 0, NULL, 0, NULL, 1, &b);
-    const vk_rect fit = vk_window_fit();
+    const vk_rect fit = vk_window_fit_for(src_w, src_h);
     if (fit.w != s_vk.sc_extent.width || fit.h != s_vk.sc_extent.height) {
         /* The bars. The clear and the blit write disjoint pixels, so they need no barrier between them. */
         static const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
@@ -2164,20 +2165,26 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     }
     VkImageBlit blit = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
+        .srcOffsets = { { 0, 0, 0 }, { (int32_t)src_w, (int32_t)src_h, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .dstOffsets = { { (int32_t)fit.x, (int32_t)fit.y, 0 },
                         { (int32_t)(fit.x + fit.w), (int32_t)(fit.y + fit.h), 1 } },
     };
-    pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+    pvkCmdBlitImage(cb, src_img, VK_IMAGE_LAYOUT_GENERAL,
                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    1, &blit, VK_FILTER_LINEAR);
+                    1, &blit, (src_w == fit.w && src_h == fit.h) ? VK_FILTER_NEAREST
+                                                                 : VK_FILTER_LINEAR);
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                           0, 0, NULL, 0, NULL, 1, &b);
+}
+
+static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
+{
+    vk_record_window_blit_from(cb, idx, s_vk.color.img, s_vk.width, s_vk.height);
 }
 
 /* Blit the offscreen target into the next swapchain image and present it. */
@@ -2251,14 +2258,19 @@ static void vk_fps_report(int final)
             r.display_fps, r.guest_fps, r.average_ms, r.p95_ms, r.worst_ms, r.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0);
 }
 
-static void vk_dump_ppm(const unsigned char* rgba)
+static void vk_dump_ppm_sized(const unsigned char* rgba, u32 w, u32 h)
 {
     FILE* f = fopen(s_vk.dump_path, "wb");
     if (!f) { VK_LOG("cannot open %s for the frame dump\n", s_vk.dump_path); return; }
-    fprintf(f, "P6\n%u %u\n255\n", s_vk.width, s_vk.height);
-    for (size_t i = 0; i < (size_t)s_vk.width * s_vk.height; i++)
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    for (size_t i = 0; i < (size_t)w * h; i++)
         fwrite(rgba + i * 4, 1, 3, f);
     fclose(f);
+}
+
+static void vk_dump_ppm(const unsigned char* rgba)
+{
+    vk_dump_ppm_sized(rgba, s_vk.width, s_vk.height);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2355,10 +2367,11 @@ static VkCommandBuffer vk_present_record_begin(void)
     return cb;
 }
 
-/* present_mu held: a direct present -- the window blit recorded after the
- * frame's, the submission waiting for the swapchain image on the GPU and
- * signalling its present. Nothing waits on the CPU. */
-static void vk_present_direct_end(VkCommandBuffer cb)
+/* present_mu held: a direct present -- the window blit recorded directly from
+ * `src_img` (`src_w x src_h`, preserving resolution-scaled surfaces without
+ * downsampling through s_vk.color), waiting for the swapchain image on the GPU
+ * and signalling its present. Nothing waits on the CPU. */
+static void vk_present_direct_end_from(VkCommandBuffer cb, VkImage src_img, u32 src_w, u32 src_h)
 {
     const u32 slot = s_vk.present_slot;
     u32 idx = 0;
@@ -2382,7 +2395,7 @@ static void vk_present_direct_end(VkCommandBuffer cb)
         else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             VK_LOG("vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r); window = 0;
         }
-        if (window) vk_record_window_blit(cb, idx);
+        if (window) vk_record_window_blit_from(cb, idx, src_img, src_w, src_h);
     }
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -2416,6 +2429,11 @@ static void vk_present_direct_end(VkCommandBuffer cb)
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
         else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
     }
+}
+
+static void vk_present_direct_end(VkCommandBuffer cb)
+{
+    vk_present_direct_end_from(cb, s_vk.color.img, s_vk.width, s_vk.height);
 }
 
 /* present_mu held: end the present's recording and submit it -- direct when
@@ -3012,18 +3030,23 @@ static int vk_pt_stage(void* user, uint32_t slot, uint32_t surface)
 {
     (void)user;
     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
-    if (!o || slot >= RSX_PRESENT_THREAD_MAX_DEPTH) return 0;
-    /* The staging image has the offscreen target's size, which the window
-     * blit reads. vk_create_image makes a view, so it needs a viewable usage
-     * besides the transfers. */
+    if (!o || !o->w || !o->h || slot >= RSX_PRESENT_THREAD_MAX_DEPTH) return 0;
+    /* Keep the staging image at the flipped surface's full physical resolution
+     * so resolution-scaled frames (e.g. 1440p/4K) reach the swapchain without
+     * ever being downsampled to s_vk.width x s_vk.height first. */
+    const u32 st_w = o->w, st_h = o->h;
+    if (s_vpt.img[slot].img && (s_vpt.img_w[slot] != st_w || s_vpt.img_h[slot] != st_h)) {
+        vk_device_idle();
+        vk_pt_destroy_image(slot);
+    }
     if (!s_vpt.img[slot].img) {
-        if (vk_create_image(&s_vpt.img[slot], VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
+        if (vk_create_image(&s_vpt.img[slot], VK_FORMAT_R8G8B8A8_UNORM, st_w, st_h,
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                             VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
             VK_LOG("present thread: staging image could not be created\n");
             return 0;
         }
-        s_vpt.img_w[slot] = s_vk.width; s_vpt.img_h[slot] = s_vk.height;
+        s_vpt.img_w[slot] = st_w; s_vpt.img_h[slot] = st_h;
         s_vpt.img_fresh[slot] = 1;
     }
     const u32 c = s_vpt.stage_next;
@@ -3049,21 +3072,26 @@ static int vk_pt_stage(void* user, uint32_t slot, uint32_t surface)
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .srcOffsets = { { 0, 0, 0 }, { (int32_t)o->w, (int32_t)o->h, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
+        .dstOffsets = { { 0, 0, 0 }, { (int32_t)st_w, (int32_t)st_h, 1 } },
     };
     pvkCmdBlitImage(cb, o->im.img, VK_IMAGE_LAYOUT_GENERAL,
-                    s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
-                    (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+                    s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
     /* PS3RECOMP_VK_DUMP: every dump_every-th staged frame is also copied from
-     * its staging image into `readback` (which only a read-back present uses,
-     * and there is none in this mode) and written out once the stage has run,
-     * on this thread, as the read-back present does. */
-    const int dump = s_vk.dump_path && s_vk.readback.buf && (++s_vpt.staged % s_vk.dump_every) == 0;
+     * its staging image into `readback` and written out once the stage has run,
+     * on this thread, at the staging image's full resolution. */
+    const VkDeviceSize dump_need = (VkDeviceSize)st_w * st_h * 4u;
+    int dump = s_vk.dump_path && s_vk.readback.buf && (++s_vpt.staged % s_vk.dump_every) == 0;
+    if (dump && s_vk.readback.size < dump_need) {
+        vk_pt_wait_stages();
+        vk_destroy_buffer(&s_vk.readback);
+        if (vk_create_host_buffer(&s_vk.readback, dump_need, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+            dump = 0;
+    }
     if (dump) {
         vk_barrier_image_on(cb, s_vpt.img[slot].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
         VkBufferImageCopy region = {
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .imageExtent = { s_vk.width, s_vk.height, 1 },
+            .imageExtent = { st_w, st_h, 1 },
         };
         pvkCmdCopyImageToBuffer(cb, s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL,
                                 s_vk.readback.buf, 1, &region);
@@ -3095,10 +3123,10 @@ static int vk_pt_stage(void* user, uint32_t slot, uint32_t surface)
         pvkWaitForFences(s_vk.device, 1, &s_vpt.stage_fences[c], VK_TRUE, UINT64_MAX);
         vk_invalidate(&s_vk.readback);
         const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
-        const size_t centre = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+        const size_t centre = ((size_t)(st_h / 2) * st_w + st_w / 2) * 4;
         s_vk.last_center = ((u32)px[centre] << 16) | ((u32)px[centre + 1] << 8) | (u32)px[centre + 2];
         s_vk.present_readback_count++;
-        vk_dump_ppm(px);
+        vk_dump_ppm_sized(px, st_w, st_h);
     }
     return 1;
 }
@@ -3146,19 +3174,25 @@ static int vk_pt_show(void* user, uint32_t slot, rsx_present_show_timing* timing
         VK_LOG("present thread: show recording failed\n");
         return 0;   /* an acquired image stays unpresented; a later acquire recycles it */
     }
-    vk_barrier_image_on(cb, s_vpt.img[slot].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    VkImageBlit blit = {
-        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vpt.img_w[slot], (int32_t)s_vpt.img_h[slot], 1 } },
-        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
-    };
-    pvkCmdBlitImage(cb, s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL,
-                    s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
-                    (s_vpt.img_w[slot] == s_vk.width && s_vpt.img_h[slot] == s_vk.height)
-                        ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-    if (window) vk_record_window_blit(cb, idx);
+    if (window) {
+        /* Blit the full-resolution staging image directly into the swapchain
+         * image so resolution-scaled output never downsamples through s_vk.color. */
+        vk_record_window_blit_from(cb, idx, s_vpt.img[slot].img,
+                                   s_vpt.img_w[slot], s_vpt.img_h[slot]);
+    } else {
+        vk_barrier_image_on(cb, s_vpt.img[slot].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        VkImageBlit blit = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vpt.img_w[slot], (int32_t)s_vpt.img_h[slot], 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
+        };
+        pvkCmdBlitImage(cb, s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL,
+                        s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+                        (s_vpt.img_w[slot] == s_vk.width && s_vpt.img_h[slot] == s_vk.height)
+                            ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    }
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .waitSemaphoreCount = window ? 1u : 0u, .pWaitSemaphores = &s_vpt.show_acquire[k],
@@ -3267,21 +3301,27 @@ static void vk_eng_present(void* user, u32 surface)
     pthread_mutex_lock(&s_vk.present_mu);
     VkCommandBuffer cb = vk_present_record_begin();
     if (cb) {
-        if (o) {
-            vk_barrier_image_on(cb, o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-            vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-            VkImageBlit blit = {
-                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .srcOffsets = { { 0, 0, 0 }, { (int32_t)o->w, (int32_t)o->h, 1 } },
-                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
-            };
-            pvkCmdBlitImage(cb, o->im.img, VK_IMAGE_LAYOUT_GENERAL,
-                            s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
-                            (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST
-                                                                        : VK_FILTER_LINEAR);
+        if (o && vk_present_direct_wanted()) {
+            /* Direct present: blit the flipped surface directly into the
+             * swapchain image at full physical resolution. */
+            vk_present_direct_end_from(cb, o->im.img, o->w, o->h);
+        } else {
+            if (o) {
+                vk_barrier_image_on(cb, o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+                vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+                VkImageBlit blit = {
+                    .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                    .srcOffsets = { { 0, 0, 0 }, { (int32_t)o->w, (int32_t)o->h, 1 } },
+                    .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                    .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
+                };
+                pvkCmdBlitImage(cb, o->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                                s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+                                (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST
+                                                                            : VK_FILTER_LINEAR);
+            }
+            vk_present_record_end(cb);
         }
-        vk_present_record_end(cb);
     }
     pthread_mutex_unlock(&s_vk.present_mu);
     s_g.last_draws = s_g.draws;
@@ -5151,7 +5191,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
 }
 
-static const rsx_draw_backend s_vk_engine_backend = {
+static rsx_draw_backend s_vk_engine_backend = {
     .user                 = NULL,
     .init                 = vk_eng_init,
     .shutdown             = vk_eng_shutdown,
@@ -5379,6 +5419,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
      * pipeline from the guest's programs, so without them it has nothing to
      * draw with, and the vtable's fixed-function path stays the default.
      * Either way PS3RECOMP_RSX_ENGINE=dispatch|vtable overrides. */
+    s_vk_engine_backend.max_target_dim = s_vk.max_dim;
     rsx_draw_engine_set_backend(&s_vk_engine_backend);
     rsx_draw_engine_set_default(s_g.on ? 1 : 0);
     if (rsx_draw_engine_enabled() && rsx_draw_engine_init(s_vk.width, s_vk.height) == 0)

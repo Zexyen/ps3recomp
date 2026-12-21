@@ -102,6 +102,9 @@ typedef struct {
     float last_clear_depth;
     int n_depth_readback;
     u32 color_w, color_h;         /* size of the last colour surface created */
+    u32 depth_w, depth_h;         /* size of the last depth target created */
+    float vp_rect[4];             /* last set_viewport(x, y, w, h) */
+    u32 rb_x, rb_y, rb_w, rb_h;   /* last readback rectangle */
     float vp_xf[8];               /* viewport epilogue after the VS constants */
 } StubState;
 
@@ -169,7 +172,7 @@ static u32 stub_surface_view(void* u, u32 surface, u32 remap, u32 fmt)
 { (void)u; (void)remap; (void)fmt; return surface; }
 
 static u32 stub_depth_create(void* u, u32 w, u32 h)
-{ (void)u; (void)w; (void)h; stub.n_depth_create++; return stub_handle(); }
+{ (void)u; stub.n_depth_create++; stub.depth_w = w; stub.depth_h = h; return stub_handle(); }
 
 /* Set by a test: the backend keeps one snapshot texture per depth target and
  * hands the same handle back, refilled, while it is alive (as the Vulkan
@@ -230,7 +233,7 @@ static void stub_bind_vtextures(void* u, const u32* tex,
 { (void)u; (void)tex; (void)smp; (void)mask; }
 
 static void stub_viewport(void* u, float x, float y, float w, float h)
-{ (void)u; (void)x; (void)y; (void)w; (void)h; }
+{ (void)u; stub.vp_rect[0] = x; stub.vp_rect[1] = y; stub.vp_rect[2] = w; stub.vp_rect[3] = h; }
 
 static void stub_scissor(void* u, u32 x, u32 y, u32 w, u32 h)
 {
@@ -300,7 +303,8 @@ static int g_stub_ramp;
 static void stub_readback(void* u, u32 s, u32 x, u32 y, u32 w, u32 h,
                           void* out, u32 pitch)
 {
-    (void)u; (void)s; (void)x; (void)y;
+    (void)u; (void)s;
+    stub.rb_x = x; stub.rb_y = y; stub.rb_w = w; stub.rb_h = h;
     const u32 bpp = pitch >= w * 8u ? 8u : 4u;
     for (u32 r = 0; r < h; r++)
         for (u32 c = 0; c < w; c++) {
@@ -3034,6 +3038,269 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* ---- resolution scaling -------------------------------------------------- */
+
+static u32 g_rs_dac_w, g_rs_dac_h;
+static u32 g_rs_clr_c[4], g_rs_clr_z[4];
+static char g_rs_ps[64 * 1024];
+
+static u32 rs_stub_dac(void* u, u32 depth, u32 w, u32 h, u32 fmt)
+{ (void)u; (void)depth; (void)fmt; g_rs_dac_w = w; g_rs_dac_h = h; return stub_handle(); }
+
+static void rs_stub_clear_c_rect(void* u, u32 s, const float rgba[4], u32 x, u32 y, u32 w, u32 h)
+{ (void)u; (void)s; (void)rgba; g_rs_clr_c[0] = x; g_rs_clr_c[1] = y; g_rs_clr_c[2] = w; g_rs_clr_c[3] = h; }
+
+static void rs_stub_clear_z_rect(void* u, u32 z, u32 f, float d, u8 st, u32 x, u32 y, u32 w, u32 h)
+{ (void)u; (void)z; (void)f; (void)d; (void)st; g_rs_clr_z[0] = x; g_rs_clr_z[1] = y; g_rs_clr_z[2] = w; g_rs_clr_z[3] = h; }
+
+static u32 rs_stub_pipe_create(void* u, const char* vs, const char* ps,
+                               const rsx_be_render_state* rs,
+                               const rsx_vertex_layout_plan* layout,
+                               u32 stride, rsx_be_format rt, u32 rt_count)
+{
+    if (ps) snprintf(g_rs_ps, sizeof g_rs_ps, "%s", ps);
+    return stub_pipeline_create(u, vs, ps, rs, layout, stride, rt, rt_count);
+}
+
+static void test_resolution_scale(void)
+{
+    printf("-- resolution scaling\n");
+
+    /* 1. String parsing: human-readable resolutions, percentages, multipliers, clamping, defaults. */
+    CHECK(rsx_draw_engine_parse_resolution_scale(NULL)    == 100u &&
+          rsx_draw_engine_parse_resolution_scale("")      == 100u &&
+          rsx_draw_engine_parse_resolution_scale("720p")  == 100u &&
+          rsx_draw_engine_parse_resolution_scale("1080p") == 150u &&
+          rsx_draw_engine_parse_resolution_scale("1440p") == 200u &&
+          rsx_draw_engine_parse_resolution_scale("2160p") == 300u &&
+          rsx_draw_engine_parse_resolution_scale("4K")    == 300u &&
+          rsx_draw_engine_parse_resolution_scale("2880p") == 400u &&
+          rsx_draw_engine_parse_resolution_scale("5k")    == 400u &&
+          rsx_draw_engine_parse_resolution_scale("540p")  == 75u  &&
+          rsx_draw_engine_parse_resolution_scale("100")   == 100u &&
+          rsx_draw_engine_parse_resolution_scale("150")   == 150u &&
+          rsx_draw_engine_parse_resolution_scale("200%")  == 200u &&
+          rsx_draw_engine_parse_resolution_scale("1.5")   == 150u &&
+          rsx_draw_engine_parse_resolution_scale("2x")    == 200u &&
+          rsx_draw_engine_parse_resolution_scale("3.0X")  == 300u &&
+          rsx_draw_engine_parse_resolution_scale("400")   == 400u &&
+          rsx_draw_engine_parse_resolution_scale("10%")   == 50u  &&
+          rsx_draw_engine_parse_resolution_scale("999")   == 400u &&
+          rsx_draw_engine_parse_resolution_scale("bogus") == 100u,
+          "resolution scale string parser handles 720p/1080p/1440p/2160p/4K, %%, multipliers and clamping");
+
+    /* 2. 200% scale: VRAM color+depth, viewport, scissor, partial clears, WPOS,
+     *    depth_as_color, depth_snapshot, MAIN exclusion, threshold exclusion,
+     *    and host-window > guest-canvas separation. */
+    rsx_draw_backend be = g_stub_backend;
+    be.pipeline_create = rs_stub_pipe_create;
+    be.depth_as_color = rs_stub_dac;
+    be.clear_color_rect = rs_stub_clear_c_rect;
+    be.clear_depth_stencil_rect = rs_stub_clear_z_rect;
+    be.max_target_dim = 16384u;
+
+    memset(&stub, 0, sizeof stub);
+    g_rs_dac_w = g_rs_dac_h = 0;
+    memset(g_rs_clr_c, 0, sizeof g_rs_clr_c);
+    memset(g_rs_clr_z, 0, sizeof g_rs_clr_z);
+    g_rs_ps[0] = 0;
+
+    rsx_draw_engine_set_backend(&be);
+    rsx_draw_engine_set_resolution_scale(200u, 16u);
+    /* Pass a 4K window size to init, then register a 1280x720 guest display
+     * buffer: guest canvas must stay 1280x720 so 200% depth is 2560x1440, not
+     * 7680x4320. */
+    CHECK(rsx_draw_engine_init(3840, 2160) == 0, "engine init with 200%% scale");
+    CHECK(rsx_draw_engine_resolution_scale() == 200u &&
+          rsx_draw_engine_resolution_scale_threshold() == 16u,
+          "engine reports active scale 200%% and threshold 16");
+    rsx_draw_engine_set_display_buffer(0, RSX_LOCATION_LOCAL, 0x00100000u, 1280u * 4u, 1280, 720);
+
+    /* Upload minimal VP + WPOS-reading FP + vertex array so draws execute. */
+    m(M_VTXFMT, 2u | (4u << 4) | (16u << 8));
+    m(M_VTXBUF_OFFSET, 0x80000000u | VTX_OFFSET);
+    {
+        u8 vp[16];
+        rsx_test_vp_mov_out(vp, 0, RSX_TEST_VP_SWZ_IDENT, 0, 1);
+        m(0x1E9C, 0);
+        for (u32 i = 0; i < 4; i++) { u32 w; memcpy(&w, vp + i * 4, 4); m(0xB80 + i * 4, w); }
+        m(0x1EA0, 0);
+    }
+    const u32 RS_FP_OFF = 0x52000u;
+    rsx_test_fp_instr(vm_base + RS_FP_OFF,
+                      RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
+                      RSX_TEST_FP_INSRC(0) | RSX_TEST_FP_END,
+                      RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
+    m(0x08E4, RS_FP_OFF | 2u);
+    m(0x1D60, 0x40u);
+
+    m(M_CONTEXT_DMA_COLOR_A, DMA_LOCAL);
+    m(M_CONTEXT_DMA_ZETA, DMA_LOCAL);
+    m(M_SURFACE_FORMAT, 8u | (2u << 5));
+    m(M_SURFACE_CLIP_H, 1280u << 16);
+    m(M_SURFACE_CLIP_V, 720u << 16);
+    m(M_COLOR_A_OFFSET, 0x00100000u);
+    m(M_COLOR_A_PITCH, 1280u * 4u);
+    m(M_ZETA_OFFSET, 0x00DD0000u);
+    m(M_ZETA_PITCH, 1280u * 4u);
+    m(M_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_0);
+    m(M_DEPTH_TEST, 1);
+    m(M_DEPTH_WRITE, 1);
+    m(0x0A6Cu, 0x0203u);
+
+    /* Right-half scissor (640, 0, 640, 720) -> physical (1280, 0, 1280, 1440). */
+    m(M_SCISSOR_H, 640u | (640u << 16));
+    m(M_SCISSOR_V, 0u   | (720u << 16));
+    m(M_CLEAR_BUFFERS, 0xF3u);
+    CHECK(stub.color_w == 2560u && stub.color_h == 1440u,
+          "200%% VRAM 1280x720 colour target allocated at 2560x1440 (got %ux%u)",
+          stub.color_w, stub.color_h);
+    CHECK(stub.depth_w == 2560u && stub.depth_h == 1440u,
+          "200%% VRAM 1280x720 depth target allocated at 2560x1440, not 4K-window-inflated (got %ux%u)",
+          stub.depth_w, stub.depth_h);
+    CHECK(g_rs_clr_c[0] == 1280u && g_rs_clr_c[1] == 0u &&
+          g_rs_clr_c[2] == 1280u && g_rs_clr_c[3] == 1440u,
+          "partial colour clear rect scaled to 1280,0 1280x1440");
+
+    /* Draw a triangle so depth is written and WPOS pipeline is created. */
+    draw_triangle();
+    CHECK(stub.vp_rect[2] == 2560.0f && stub.vp_rect[3] == 1440.0f,
+          "viewport scaled to 2560x1440 (got %.1fx%.1f)", stub.vp_rect[2], stub.vp_rect[3]);
+    CHECK(stub.scissor[0] == 1280u && stub.scissor[1] == 0u &&
+          stub.scissor[2] == 1280u && stub.scissor[3] == 1440u,
+          "scissor scaled to 1280,0 1280x1440");
+    CHECK(strstr(g_rs_ps, "input.position.xy *= float2(0.5, 0.5);") != NULL,
+          "WPOS fragment shader patched with inverse resolution scale 0.5");
+
+    /* Partial depth clear on the same right half after full depth exists. */
+    m(M_CLEAR_BUFFERS, 0x03u);
+    CHECK(g_rs_clr_z[0] == 1280u && g_rs_clr_z[1] == 0u &&
+          g_rs_clr_z[2] == 1280u && g_rs_clr_z[3] == 1440u,
+          "partial depth clear rect scaled to 1280,0 1280x1440");
+
+    /* Present + readback_center must read physical centre (1280, 720). */
+    rsx_draw_engine_present_buffer(0);
+    (void)rsx_draw_engine_readback_center();
+    CHECK(stub.rb_x == 1280u && stub.rb_y == 720u && stub.rb_w == 1u && stub.rb_h == 1u,
+          "readback_center samples physical centre (1280, 720) instead of guest (640, 360)");
+
+    /* Guest 2D transfer readback on scaled surface downsamples physical -> guest. */
+    g_stub_pixel[0] = 0xAA; g_stub_pixel[1] = 0xBB; g_stub_pixel[2] = 0xCC; g_stub_pixel[3] = 0xFF;
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x00100000u, 1280u * 4u, 16, 8);
+    CHECK(stub.rb_w == 32u && stub.rb_h == 16u,
+          "guest_read on 200%% surface reads physical 32x16 before downsampling to 16x8");
+    const u8* dst_px = vm_base + GUEST_LOCAL_EA + 0x00100000u;
+    CHECK(dst_px[0] == 0xFF && dst_px[1] == 0xAA && dst_px[2] == 0xBB && dst_px[3] == 0xCC,
+          "downsampled guest_read stores expected A8R8G8B8 pixel");
+
+    /* Depth readback as A8R8G8B8 (depth_as_color) scales 1280x720 -> 2560x1440. */
+    m(M_SCISSOR_H, 0u | (1280u << 16));
+    m(M_SCISSOR_V, 0u | (720u  << 16));
+    m(M_COLOR_A_OFFSET, 0x00500000u);
+    m(M_ZETA_OFFSET, 0x00EE0000u);
+    m(M_DEPTH_TEST, 0); m(M_DEPTH_WRITE, 0);
+    /* Sample unit 0 pointing at 0x00DD0000 as linear A8R8G8B8 1280x720. */
+    const u32 T0 = 0x1A00u;
+    m(T0 + 0x00, 0x00DD0000u);
+    m(T0 + 0x04, 1u | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
+    m(T0 + 0x08, 0x00030303u);
+    m(T0 + 0x0C, 0x80000000u);
+    m(T0 + 0x10, 0x0000AAE4u);
+    m(T0 + 0x14, 0x02020000u);
+    m(T0 + 0x18, (1280u << 16) | 720u);
+    m(0x1840u,   1280u * 4u);
+    /* FP that samples unit 0 so sink_bind_textures resolves it. */
+    const u32 RS_TEX_FP_OFF = 0x52100u;
+    rsx_test_fp_instr(vm_base + RS_TEX_FP_OFF,
+                      RSX_TEST_FP_OPC(0x17u) | RSX_TEST_FP_MASK_XYZW |
+                      RSX_TEST_FP_INSRC(4) | RSX_TEST_FP_END,
+                      RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
+    m(0x08E4, RS_TEX_FP_OFF | 2u);
+    draw_triangle();
+    CHECK(g_rs_dac_w == 2560u && g_rs_dac_h == 1440u,
+          "depth_as_color on 200%% depth target converts full 2560x1440 (got %ux%u)",
+          g_rs_dac_w, g_rs_dac_h);
+
+    /* Depth snapshot of a 512x512 sub-region scales to 1024x1024. */
+    m(T0 + 0x04, 1u | (2u << 4) | ((0x90u | 0x20u) << 8) | (1u << 16));
+    m(T0 + 0x18, (512u << 16) | 512u);
+    m(0x1840u,   1280u * 4u);
+    draw_triangle();
+    CHECK(stub.snapshot_w == 1024u && stub.snapshot_h == 1024u,
+          "depth_snapshot of 512x512 shadow region scales to 1024x1024 (got %ux%u)",
+          stub.snapshot_w, stub.snapshot_h);
+
+    /* Main-memory surface (ACV AC paint bake at 1:0x00100000 512x256) MUST stay 1x. */
+    m(0x08E4, 0);
+    m(M_CONTEXT_DMA_COLOR_A, DMA_MAIN);
+    m(M_COLOR_A_OFFSET, 0x00100000u);
+    m(M_SURFACE_CLIP_H, 512u << 16);
+    m(M_SURFACE_CLIP_V, 256u << 16);
+    m(M_COLOR_A_PITCH, 512u * 4u);
+    m(M_SCISSOR_H, 0u | (512u << 16));
+    m(M_SCISSOR_V, 0u | (256u << 16));
+    draw_triangle();
+    CHECK(stub.color_w == 512u && stub.color_h == 256u &&
+          stub.vp_rect[2] == 512.0f && stub.vp_rect[3] == 256.0f,
+          "MAIN-memory 512x256 paint target stays unscaled (got %ux%u, vp %.0fx%.0f)",
+          stub.color_w, stub.color_h, stub.vp_rect[2], stub.vp_rect[3]);
+
+    /* Below-threshold VRAM targets (8x8 luminance reduction, 256x1 1D LUT) stay 1x. */
+    m(M_CONTEXT_DMA_COLOR_A, DMA_LOCAL);
+    m(M_COLOR_A_OFFSET, 0x00900000u);
+    m(M_SURFACE_CLIP_H, 8u << 16);
+    m(M_SURFACE_CLIP_V, 8u << 16);
+    m(M_COLOR_A_PITCH, 8u * 4u);
+    m(M_SCISSOR_H, 0u | (8u << 16));
+    m(M_SCISSOR_V, 0u | (8u << 16));
+    draw_triangle();
+    CHECK(stub.color_w == 8u && stub.color_h == 8u,
+          "8x8 VRAM luminance target (< threshold 16) stays unscaled (got %ux%u)",
+          stub.color_w, stub.color_h);
+
+    m(M_COLOR_A_OFFSET, 0x00910000u);
+    m(M_SURFACE_CLIP_H, 256u << 16);
+    m(M_SURFACE_CLIP_V, 1u << 16);
+    m(M_COLOR_A_PITCH, 256u * 4u);
+    m(M_SCISSOR_H, 0u | (256u << 16));
+    m(M_SCISSOR_V, 0u | (1u << 16));
+    draw_triangle();
+    CHECK(stub.color_w == 256u && stub.color_h == 1u,
+          "256x1 1D LUT target stays unscaled (got %ux%u)", stub.color_w, stub.color_h);
+
+    rsx_draw_engine_shutdown();
+
+    /* 3. 150% scale (720p -> 1080p) & max_target_dim cap. */
+    be.max_target_dim = 2048u;
+    memset(&stub, 0, sizeof stub);
+    rsx_draw_engine_set_backend(&be);
+    rsx_draw_engine_set_resolution_scale(150u, 16u);
+    CHECK(rsx_draw_engine_init(1280, 720) == 0, "engine init with 150%% scale");
+    m(M_CONTEXT_DMA_COLOR_A, DMA_LOCAL);
+    m(M_SURFACE_FORMAT, 8u | (2u << 5));
+    m(M_SURFACE_CLIP_H, 1280u << 16);
+    m(M_SURFACE_CLIP_V, 720u << 16);
+    m(M_COLOR_A_OFFSET, 0x00100000u);
+    m(M_COLOR_A_PITCH, 1280u * 4u);
+    m(M_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_0);
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    CHECK(stub.color_w == 1920u && stub.color_h == 1080u,
+          "150%% 1280x720 scales exactly to 1920x1080 (got %ux%u)", stub.color_w, stub.color_h);
+
+    /* 2048x1024 * 150% = 3072x1536 > max_target_dim (2048) -> falls back to native 2048x1024. */
+    m(M_COLOR_A_OFFSET, 0x00200000u);
+    m(M_SURFACE_CLIP_H, 2048u << 16);
+    m(M_SURFACE_CLIP_V, 1024u << 16);
+    m(M_COLOR_A_PITCH, 2048u * 4u);
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    CHECK(stub.color_w == 2048u && stub.color_h == 1024u,
+          "target exceeding max_target_dim falls back cleanly to native 2048x1024 (got %ux%u)",
+          stub.color_w, stub.color_h);
+
+    rsx_draw_engine_shutdown();
+    rsx_draw_engine_set_backend(&g_stub_backend);
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3091,6 +3358,7 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_target_churn();
+    test_resolution_scale();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",

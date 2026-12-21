@@ -114,6 +114,8 @@ extern u32 ppu_vm_size;
 typedef struct {
     u32 location, offset;
     u32 w, h;
+    u32 phys_w, phys_h;     /* host GPU target size (scaled from w, h when scaled != 0) */
+    u8  scaled;
     u32 pitch;              /* guest bytes per row, from SET_SURFACE_PITCH */
     u32 aa_grid;            /* samples per pixel, aa_sx | aa_sy << 8          */
     rsx_be_format fmt;
@@ -128,6 +130,8 @@ typedef struct {
 typedef struct {
     u32 location, offset;
     u32 w, h;
+    u32 phys_w, phys_h;     /* host GPU depth target size */
+    u8  scaled;
     u32 handle;
     u32 snapshot;          /* sampleable copy, or 0                        */
     u32 snap_w, snap_h;    /* the region that copy holds                    */
@@ -195,6 +199,8 @@ static struct {
     int ready;
     int default_on;
     u32 width, height;
+    u32 res_scale_pct;
+    u32 res_scale_threshold;
 
     rsx_dispatch rsx;
     rsx_dsp_texture decoded_textures[RSX_DSP_NUM_TEXTURES];
@@ -878,19 +884,173 @@ static void eng_churn_note(u32 kind, u32 location, u32 offset, u32 ofmt, u32 ow,
  * sample resolution, so the same memory declared without antialiasing is a
  * different layout, and drawing it into the larger target would squeeze the
  * frame into its left part. */
+/* ---- resolution scaling -------------------------------------------------- */
+
+#define ENG_RES_SCALE_MIN_PCT       50u
+#define ENG_RES_SCALE_MAX_PCT       400u
+#define ENG_RES_SCALE_DEFAULT_THRESH 16u
+
+static int s_res_scale_override_set;
+static u32 s_res_scale_override_pct = 100u;
+static u32 s_res_scale_override_thresh = ENG_RES_SCALE_DEFAULT_THRESH;
+
+u32 rsx_draw_engine_parse_resolution_scale(const char* str)
+{
+    if (!str || !*str) return 100u;
+    while (*str == ' ' || *str == '\t') str++;
+    if (!*str) return 100u;
+    char* end = NULL;
+    const double v = strtod(str, &end);
+    if (end == str || !(v > 0.0)) return 100u;
+    while (*end == ' ' || *end == '\t') end++;
+    int is_pct  = (*end == '%');
+    int is_mult = (*end == 'x' || *end == 'X');
+    int is_p    = (*end == 'p' || *end == 'P');
+    int is_k    = (*end == 'k' || *end == 'K');
+    if (*end && !is_pct && !is_mult && !is_p && !is_k) return 100u;
+    if (*end && end[1] != '\0') {
+        const char* tail = end + 1;
+        while (*tail == ' ' || *tail == '\t') tail++;
+        if (*tail) return 100u;
+    }
+    double pct_d;
+    if (is_p)         pct_d = (v * 100.0) / 720.0;       /* e.g. 1080p -> 150, 1440p -> 200, 2160p -> 300 */
+    else if (is_k)    pct_d = (v == 4.0) ? 300.0 : (v == 5.0) ? 400.0 : (v * 75.0);
+    else if (is_pct)  pct_d = v;
+    else if (is_mult) pct_d = v * 100.0;
+    else              pct_d = (v >= 25.0) ? v : (v * 100.0);
+    if (pct_d < (double)ENG_RES_SCALE_MIN_PCT) return ENG_RES_SCALE_MIN_PCT;
+    if (pct_d > (double)ENG_RES_SCALE_MAX_PCT) return ENG_RES_SCALE_MAX_PCT;
+    return (u32)(pct_d + 0.5);
+}
+
+void rsx_draw_engine_set_resolution_scale(u32 scale_pct, u32 threshold)
+{
+    if (scale_pct == 0u) {
+        s_res_scale_override_set = 0;
+        s_res_scale_override_pct = 100u;
+        s_res_scale_override_thresh = ENG_RES_SCALE_DEFAULT_THRESH;
+        return;
+    }
+    if (scale_pct < ENG_RES_SCALE_MIN_PCT) scale_pct = ENG_RES_SCALE_MIN_PCT;
+    if (scale_pct > ENG_RES_SCALE_MAX_PCT) scale_pct = ENG_RES_SCALE_MAX_PCT;
+    s_res_scale_override_set = 1;
+    s_res_scale_override_pct = scale_pct;
+    s_res_scale_override_thresh = threshold ? threshold : ENG_RES_SCALE_DEFAULT_THRESH;
+    if (g.ready) {
+        g.res_scale_pct = s_res_scale_override_pct;
+        g.res_scale_threshold = s_res_scale_override_thresh;
+    }
+}
+
+u32 rsx_draw_engine_resolution_scale(void)
+{
+    return g.ready ? g.res_scale_pct
+                   : (s_res_scale_override_set ? s_res_scale_override_pct : 100u);
+}
+
+u32 rsx_draw_engine_resolution_scale_threshold(void)
+{
+    return g.ready ? g.res_scale_threshold
+                   : (s_res_scale_override_set ? s_res_scale_override_thresh
+                                               : ENG_RES_SCALE_DEFAULT_THRESH);
+}
+
+/* The guest's native canvas size: the largest registered display buffer when
+ * the title has declared one via cellGcmSetDisplayBuffer (so a 4K host window
+ * never inflates a 720p title's guest depth/clip defaults), else g.width/h. */
+static void eng_guest_canvas(u32* out_w, u32* out_h)
+{
+    u32 w = 0, h = 0;
+    for (u32 i = 0; i < 8; i++) {
+        if (!g.display_buffers[i].valid) continue;
+        if (g.display_buffers[i].width  > w) w = g.display_buffers[i].width;
+        if (g.display_buffers[i].height > h) h = g.display_buffers[i].height;
+    }
+    *out_w = w ? w : g.width;
+    *out_h = h ? h : g.height;
+}
+
+static int eng_is_display_buffer(u32 location, u32 offset)
+{
+    for (u32 i = 0; i < 8; i++)
+        if (g.display_buffers[i].valid &&
+            g.display_buffers[i].location == location &&
+            g.display_buffers[i].offset == offset)
+            return 1;
+    return 0;
+}
+
+static u32 eng_max_phys_dim(void)
+{
+    return (g.be && g.be->max_target_dim) ? g.be->max_target_dim : ENG_MAX_SURFACE_DIM;
+}
+
+static u32 eng_scale_dim(u32 d)
+{
+    const u64 v = ((u64)d * g.res_scale_pct + 50u) / 100u;
+    return v < 1u ? 1u : (u32)v;
+}
+
+static u32 eng_scale_coord(u32 c, u32 guest_dim, u32 phys_dim)
+{
+    if (!guest_dim || guest_dim == phys_dim) return c;
+    return (u32)(((u64)c * phys_dim + guest_dim / 2u) / guest_dim);
+}
+
+static void eng_scale_rect(const u32 rc[4], u32 gw, u32 gh, u32 pw, u32 ph, u32 out[4])
+{
+    if (!gw || !gh || (gw == pw && gh == ph)) {
+        memcpy(out, rc, 4 * sizeof(u32));
+        return;
+    }
+    u32 x0 = eng_scale_coord(rc[0], gw, pw);
+    u32 y0 = eng_scale_coord(rc[1], gh, ph);
+    u32 x1 = eng_scale_coord(rc[0] + rc[2], gw, pw);
+    u32 y1 = eng_scale_coord(rc[1] + rc[3], gh, ph);
+    if (x0 > pw) x0 = pw;
+    if (y0 > ph) y0 = ph;
+    if (x1 > pw) x1 = pw;
+    if (y1 > ph) y1 = ph;
+    if (rc[2] && x1 <= x0 && x0 < pw) x1 = x0 + 1u;
+    if (rc[3] && y1 <= y0 && y0 < ph) y1 = y0 + 1u;
+    out[0] = x0; out[1] = y0;
+    out[2] = x1 > x0 ? x1 - x0 : 0u;
+    out[3] = y1 > y0 ? y1 - y0 : 0u;
+}
+
+/* Eligible for internal resolution scaling: scaling is active (!= 100%), not a
+ * main-memory CPU-readback scratch surface (unless it is a display buffer),
+ * meets the minimum 2D dimension threshold, and fits inside max_target_dim. */
+static int eng_should_scale(u32 location, u32 offset, u32 w, u32 h)
+{
+    if (g.res_scale_pct == 100u) return 0;
+    if (location == RSX_LOCATION_MAIN && !eng_is_display_buffer(location, offset))
+        return 0;
+    if (w < g.res_scale_threshold || h < g.res_scale_threshold) return 0;
+    const u32 pw = eng_scale_dim(w), ph = eng_scale_dim(h);
+    const u32 lim = eng_max_phys_dim();
+    if (pw > lim || ph > lim) return 0;
+    return pw != w || ph != h;
+}
+
 static int eng_surface_to_guest(u32 slot);
 
-static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
-                          rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
+static u32 eng_surface_get_ex(u32 location, u32 offset, u32 want_w, u32 want_h,
+                              rsx_be_format want_fmt, u32 pitch, u32 aa_grid,
+                              int scale_mode)
 {
-    if (!want_w) want_w = g.width;
-    if (!want_h) want_h = g.height;
+    u32 cw, ch;
+    eng_guest_canvas(&cw, &ch);
+    if (!want_w) want_w = cw;
+    if (!want_h) want_h = ch;
 
     u32 slot = ENG_MAX_SURFACES;
     for (u32 i = 0; i < g.n_surfaces; i++)
         if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
             const eng_surface* s = &g.surfaces[i];
-            if (s->fmt == want_fmt &&
+            const int scale_ok = (scale_mode < 0) || (s->scaled == (u8)(scale_mode != 0));
+            if (s->fmt == want_fmt && scale_ok &&
                 ((s->w == want_w && s->h == want_h) ||
                  (pitch && s->pitch == pitch && s->aa_grid == aa_grid &&
                   s->w >= want_w && s->h >= want_h))) {
@@ -923,11 +1083,26 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
         }
     }
 
+    int scaled = (scale_mode < 0) ? eng_should_scale(location, offset, want_w, want_h)
+                                  : (scale_mode != 0 && g.res_scale_pct != 100u);
+    u32 phys_w = scaled ? eng_scale_dim(want_w) : want_w;
+    u32 phys_h = scaled ? eng_scale_dim(want_h) : want_h;
+    const u32 lim = eng_max_phys_dim();
+    if (scaled && (phys_w > lim || phys_h > lim || (phys_w == want_w && phys_h == want_h))) {
+        scaled = 0; phys_w = want_w; phys_h = want_h;
+    }
+
     u32 seed_row = 0;
-    const void* seed = eng_surface_seed(location, offset, want_w, want_h,
-                                        want_fmt, &seed_row);
-    const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
-                                                 want_w, want_h, seed, seed_row);
+    const void* seed = scaled ? NULL : eng_surface_seed(location, offset, want_w, want_h,
+                                                        want_fmt, &seed_row);
+    u32 handle = g.be->color_target_create(g.be->user, want_fmt,
+                                           phys_w, phys_h, seed, seed_row);
+    if (!handle && scaled) {
+        scaled = 0; phys_w = want_w; phys_h = want_h;
+        seed = eng_surface_seed(location, offset, want_w, want_h, want_fmt, &seed_row);
+        handle = g.be->color_target_create(g.be->user, want_fmt,
+                                           phys_w, phys_h, seed, seed_row);
+    }
     if (!handle)
         return (!evicted && slot < g.n_surfaces && g.surfaces[slot].handle) ? slot : ENG_INVALID;
 
@@ -945,17 +1120,30 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
         eng_surface_to_guest(slot);
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset;
-    s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
+    s->w = want_w; s->h = want_h;
+    s->phys_w = phys_w; s->phys_h = phys_h; s->scaled = (u8)scaled;
+    s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
     s->color_serial = 0;
     s->guest_dirty = 0;
     s->last_use = g.frames;
     if (slot == g.n_surfaces) g.n_surfaces++;
-    { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 16))
-        fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u fmt %d%s\n",
-                location, offset, want_w, want_h, (int)want_fmt,
-                seed ? " (seeded from guest memory)" : ""); }
+    { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 16)) {
+        if (scaled)
+            fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u (scaled %ux%u) fmt %d\n",
+                    location, offset, want_w, want_h, phys_w, phys_h, (int)want_fmt);
+        else
+            fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u fmt %d%s\n",
+                    location, offset, want_w, want_h, (int)want_fmt,
+                    seed ? " (seeded from guest memory)" : "");
+    } }
     return slot;
+}
+
+static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
+{
+    return eng_surface_get_ex(location, offset, want_w, want_h, want_fmt, pitch, aa_grid, -1);
 }
 
 /* The colour targets SET_SURFACE_COLOR_TARGET names, as slots into
@@ -986,12 +1174,13 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
     };
     for (u32 i = 0; i < 3; i++) {
         if (sf.color_target < mrt_from[i]) break;
-        /* At A's size, which may be larger than the clip (see above): the
-         * framebuffer takes A's extent, and every attachment must cover it. */
-        const u32 slot = eng_surface_get(sf.color_location[i + 1],
-                                         sf.color_offset[i + 1],
-                                         g.surfaces[first].w, g.surfaces[first].h, fmt,
-                                         sf.color_pitch[i + 1], aa_grid);
+        /* At A's size and scale, so every MRT attachment has identical physical
+         * dimensions even if a secondary target sits in a different memory space. */
+        const u32 slot = eng_surface_get_ex(sf.color_location[i + 1],
+                                            sf.color_offset[i + 1],
+                                            g.surfaces[first].w, g.surfaces[first].h, fmt,
+                                            sf.color_pitch[i + 1], aa_grid,
+                                            g.surfaces[first].scaled ? 1 : 0);
         if (slot == ENG_INVALID) break;
         g.surfaces[slot].pitch = sf.color_pitch[i + 1];
         /* A set naming one buffer twice would attach the same target twice,
@@ -1124,7 +1313,57 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
     u8* rows = eng_coherence_buffer(n * bpp * h);
     if (!rows) return;
     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
-    g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
+    if (s->phys_w != s->w || s->phys_h != s->h) {
+        const u32 grc[4] = { x, y, n, h };
+        u32 prc[4];
+        eng_scale_rect(grc, s->w, s->h, s->phys_w, s->phys_h, prc);
+        const u32 px = prc[0], py = prc[1], pn = prc[2], ph = prc[3];
+        if (!pn || !ph) return;
+        u8* phys_rows = (u8*)malloc((size_t)pn * bpp * ph);
+        if (!phys_rows) return;
+        g.be->readback(g.be->user, s->handle, px, py, pn, ph, phys_rows, pn * bpp);
+        if (bpp == 4u) {
+            for (u32 r = 0; r < h; r++) {
+                const u32 sy0 = (u32)((u64)r * ph / h);
+                u32 sy1 = (u32)((u64)(r + 1u) * ph / h);
+                if (sy1 <= sy0) sy1 = sy0 + 1u;
+                if (sy1 > ph) sy1 = ph;
+                for (u32 c = 0; c < n; c++) {
+                    const u32 sx0 = (u32)((u64)c * pn / n);
+                    u32 sx1 = (u32)((u64)(c + 1u) * pn / n);
+                    if (sx1 <= sx0) sx1 = sx0 + 1u;
+                    if (sx1 > pn) sx1 = pn;
+                    u32 acc[4] = { 0, 0, 0, 0 }, cnt = 0;
+                    for (u32 sy = sy0; sy < sy1; sy++)
+                        for (u32 sx = sx0; sx < sx1; sx++) {
+                            const u8* sp = phys_rows + ((size_t)sy * pn + sx) * 4u;
+                            acc[0] += sp[0]; acc[1] += sp[1];
+                            acc[2] += sp[2]; acc[3] += sp[3];
+                            cnt++;
+                        }
+                    u8* dp = rows + ((size_t)r * n + c) * 4u;
+                    dp[0] = (u8)((acc[0] + cnt / 2u) / cnt);
+                    dp[1] = (u8)((acc[1] + cnt / 2u) / cnt);
+                    dp[2] = (u8)((acc[2] + cnt / 2u) / cnt);
+                    dp[3] = (u8)((acc[3] + cnt / 2u) / cnt);
+                }
+            }
+        } else {
+            for (u32 r = 0; r < h; r++) {
+                u32 sr = (u32)(((u64)r * ph + h / 2u) / h);
+                if (sr >= ph) sr = ph - 1u;
+                for (u32 c = 0; c < n; c++) {
+                    u32 sc = (u32)(((u64)c * pn + n / 2u) / n);
+                    if (sc >= pn) sc = pn - 1u;
+                    memcpy(rows + ((size_t)r * n + c) * bpp,
+                           phys_rows + ((size_t)sr * pn + sc) * bpp, bpp);
+                }
+            }
+        }
+        free(phys_rows);
+    } else {
+        g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
+    }
     if (eng_coherence_log())
         fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u <- surface 0x%08X (%u bpp) at %u,%u:"
                         " %u non-zero pixels\n", location, offset, w, h, s->offset, bpp, x, y,
@@ -1176,7 +1415,29 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
         fprintf(stderr, "[rsx engine] guest_wrote %u:0x%08X %ux%u -> surface 0x%08X at %u,%u:"
                         " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
                 eng_nonzero_pixels(rows, w * h, 4u));
-    g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+    if (s->phys_w != s->w || s->phys_h != s->h) {
+        const u32 grc[4] = { x, y, w, h };
+        u32 prc[4];
+        eng_scale_rect(grc, s->w, s->h, s->phys_w, s->phys_h, prc);
+        const u32 px = prc[0], py = prc[1], pw = prc[2], ph = prc[3];
+        if (!pw || !ph) return;
+        u8* up = (u8*)malloc((size_t)pw * 4u * ph);
+        if (!up) return;
+        for (u32 r = 0; r < ph; r++) {
+            u32 sr = (u32)((u64)r * h / ph);
+            if (sr >= h) sr = h - 1u;
+            for (u32 c = 0; c < pw; c++) {
+                u32 sc = (u32)((u64)c * w / pw);
+                if (sc >= w) sc = w - 1u;
+                memcpy(up + ((size_t)r * pw + c) * 4u,
+                       rows + ((size_t)sr * w + sc) * 4u, 4u);
+            }
+        }
+        g.be->color_target_write(g.be->user, s->handle, px, py, pw, ph, up, pw * 4u);
+        free(up);
+    } else {
+        g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+    }
     g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
 }
 
@@ -1193,19 +1454,23 @@ static u32 eng_current_surface(void)
  * upstream's ef3271b records that as "the black player-character mass". */
 static void eng_zdepth_extend(eng_zdepth* z, u32 rt_w, u32 rt_h)
 {
-    if (!rt_w) rt_w = g.width;
-    if (!rt_h) rt_h = g.height;
+    u32 cw, ch;
+    eng_guest_canvas(&cw, &ch);
+    if (!rt_w) rt_w = cw;
+    if (!rt_h) rt_h = ch;
     if (rt_w > z->ext_w) z->ext_w = rt_w < z->w ? rt_w : z->w;
     if (rt_h > z->ext_h) z->ext_h = rt_h < z->h ? rt_h : z->h;
 }
 
 static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
 {
-    /* The attachment must cover the whole canvas: an early pass declaring a
-     * smaller clip than the live viewport otherwise gets a target the host
+    /* The attachment must cover the whole guest canvas: an early pass declaring
+     * a smaller clip than the live viewport otherwise gets a target the host
      * API rejects when a later, larger pass binds it. */
-    u32 want_w = rt_w > g.width ? rt_w : g.width;
-    u32 want_h = rt_h > g.height ? rt_h : g.height;
+    u32 cw, ch;
+    eng_guest_canvas(&cw, &ch);
+    u32 want_w = rt_w > cw ? rt_w : cw;
+    u32 want_h = rt_h > ch ? rt_h : ch;
     if (want_w > ENG_MAX_SURFACE_DIM || want_h > ENG_MAX_SURFACE_DIM)
         return ENG_INVALID;
 
@@ -1236,7 +1501,14 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
         }
     }
 
-    const u32 handle = g.be->depth_target_create(g.be->user, want_w, want_h);
+    int scaled = eng_should_scale(location, offset, want_w, want_h);
+    u32 phys_w = scaled ? eng_scale_dim(want_w) : want_w;
+    u32 phys_h = scaled ? eng_scale_dim(want_h) : want_h;
+    u32 handle = g.be->depth_target_create(g.be->user, phys_w, phys_h);
+    if (!handle && scaled) {
+        scaled = 0; phys_w = want_w; phys_h = want_h;
+        handle = g.be->depth_target_create(g.be->user, phys_w, phys_h);
+    }
     if (!handle)
         return (!evicted && slot < g.n_zdepths && g.zdepths[slot].handle) ? slot : ENG_INVALID;
 
@@ -1257,6 +1529,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     z->conv = 0;
     z->location = location; z->offset = offset;
     z->w = want_w; z->h = want_h;
+    z->phys_w = phys_w; z->phys_h = phys_h; z->scaled = (u8)scaled;
     z->handle = handle;
     z->snapshot = 0;
     z->cleared = 0;
@@ -1292,7 +1565,13 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
     if (z->snapshot_valid && z->snapshot && z->snap_w == w && z->snap_h == h)
         return z->snapshot;
     if (!g.be->depth_snapshot) return 0;
-    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, w, h);
+    u32 pw = z->scaled ? eng_scale_coord(w, z->w, z->phys_w) : w;
+    u32 ph = z->scaled ? eng_scale_coord(h, z->h, z->phys_h) : h;
+    if (!pw) pw = 1u;
+    if (!ph) ph = 1u;
+    if (pw > z->phys_w) pw = z->phys_w;
+    if (ph > z->phys_h) ph = z->phys_h;
+    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, pw, ph);
     if (!tex) return 0;
     /* The stale copy goes. A depth clear invalidates the snapshot and the
      * next read takes a new one, so a shadow map cleared and read every frame
@@ -1348,7 +1627,13 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
         return 0;
     if (!z->conv || z->conv_serial != z->depth_serial || z->conv_fmt != base_fmt ||
         z->conv_w != t->width || z->conv_h != t->height) {
-        const u32 tex = g.be->depth_as_color(g.be->user, z->handle, t->width, t->height,
+        u32 pw = z->scaled ? eng_scale_coord(t->width, z->w, z->phys_w) : t->width;
+        u32 ph = z->scaled ? eng_scale_coord(t->height, z->h, z->phys_h) : t->height;
+        if (!pw) pw = 1u;
+        if (!ph) ph = 1u;
+        if (pw > z->phys_w) pw = z->phys_w;
+        if (ph > z->phys_h) ph = z->phys_h;
+        const u32 tex = g.be->depth_as_color(g.be->user, z->handle, pw, ph,
                                              base_fmt);
         if (!tex) return 0;
         if (z->conv) g.be->texture_release(g.be->user, z->conv);
@@ -1831,9 +2116,32 @@ static int eng_zdepth_to_guest(u32 slot)
         s_depth_cap = w * h;
     }
     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
-    if (g.be->depth_readback(g.be->user, z->handle, 0, 0, w, h, s_depth_rows,
-                             w * (u32)sizeof(float)) != 0)
+    if (z->phys_w != z->w || z->phys_h != z->h) {
+        u32 pw = eng_scale_coord(w, z->w, z->phys_w);
+        u32 ph = eng_scale_coord(h, z->h, z->phys_h);
+        if (!pw) pw = 1u;
+        if (!ph) ph = 1u;
+        if (pw > z->phys_w) pw = z->phys_w;
+        if (ph > z->phys_h) ph = z->phys_h;
+        float* phys_d = (float*)malloc((size_t)pw * ph * sizeof(float));
+        if (!phys_d) return 0;
+        const int rc = g.be->depth_readback(g.be->user, z->handle, 0, 0, pw, ph,
+                                            phys_d, pw * (u32)sizeof(float));
+        if (rc != 0) { free(phys_d); return 0; }
+        for (u32 r = 0; r < h; r++) {
+            u32 sr = (u32)(((u64)r * ph + h / 2u) / h);
+            if (sr >= ph) sr = ph - 1u;
+            for (u32 c = 0; c < w; c++) {
+                u32 sc = (u32)(((u64)c * pw + w / 2u) / w);
+                if (sc >= pw) sc = pw - 1u;
+                s_depth_rows[(size_t)r * w + c] = phys_d[(size_t)sr * pw + sc];
+            }
+        }
+        free(phys_d);
+    } else if (g.be->depth_readback(g.be->user, z->handle, 0, 0, w, h, s_depth_rows,
+                                    w * (u32)sizeof(float)) != 0) {
         return 0;
+    }
     /* Rows of a zeta in tiled main memory are built here and stored through the tiling. */
     const int tiled = eng_tiled(z->location, z->offset, z->pitch * h);
     static u8* tile_row;
@@ -1863,13 +2171,15 @@ static int eng_zdepth_to_guest(u32 slot)
  * guest-memory copy needs to lay it out. */
 static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
 {
+    u32 cw, ch;
+    eng_guest_canvas(&cw, &ch);
     eng_zdepth* z = &g.zdepths[slot];
     z->depth_serial = ++g.write_serial;
     z->guest_dirty = 1;
     z->zfmt = sf->depth_format;
     z->pitch = sf->zeta_pitch;
-    z->used_w = sf->clip_w ? sf->clip_w : g.width;
-    z->used_h = sf->clip_h ? sf->clip_h : g.height;
+    z->used_w = sf->clip_w ? sf->clip_w : cw;
+    z->used_h = sf->clip_h ? sf->clip_h : ch;
 }
 
 static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
@@ -2445,7 +2755,7 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
                     mn, mx, unit < 0 ? "no free texture unit" : "no depth target");
         return;
     }
-    const int same_size = z->dbz_copy && z->dbz_w == z->w && z->dbz_h == z->h;
+    const int same_size = z->dbz_copy && z->dbz_w == z->phys_w && z->dbz_h == z->phys_h;
     const int current = same_size &&
         (z->dbz_serial == z->depth_serial ||
          (eng_depth_bounds_mode() == 2 && z->dbz_pass == s_dbz_pass_id));
@@ -2454,11 +2764,11 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
         u32 tex = 0;
         if (same_size && g.be->depth_snapshot_into)   /* reuse the copy's texture */
             tex = g.be->depth_snapshot_into(g.be->user, z->handle, z->dbz_copy);
-        if (!tex) tex = g.be->depth_snapshot(g.be->user, z->handle, z->w, z->h);
+        if (!tex) tex = g.be->depth_snapshot(g.be->user, z->handle, z->phys_w, z->phys_h);
         if (!tex) return;
         if (z->dbz_copy && z->dbz_copy != tex && g.be->texture_release)
             g.be->texture_release(g.be->user, z->dbz_copy);
-        z->dbz_copy = tex; z->dbz_w = z->w; z->dbz_h = z->h;
+        z->dbz_copy = tex; z->dbz_w = z->phys_w; z->dbz_h = z->phys_h;
         z->dbz_serial = z->depth_serial;
         z->dbz_pass = s_dbz_pass_id;
     }
@@ -2469,7 +2779,9 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
 
 static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
-                            rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
+                            rsx_be_format rt_fmt, u32 rt_count,
+                            const eng_surface* target_surf,
+                            int* out_fixed,
                             u32* out_tex_used, u64* out_fp_hash)
 {
     *out_fixed = 1;
@@ -2555,6 +2867,8 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
 
     rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES] = {{0}};
     u32 shadow_mask = 0;
+    u32 shadow_unnorm_mask = 0;
+    u32 shadow_unnorm_dim[RSX_DSP_NUM_TEXTURES][2] = {{0}};
     const u32 sampled_units = fixed ? 0 : (fpa ? fpa->sampled_units : rsx_fp_texture_units(fp_uc, fp_size));
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
         if (!(sampled_units & (1u << u))) continue;
@@ -2562,7 +2876,20 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         eng_get_texture(u, &t);
         rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension,
             t.cubemap, t.mipmaps, t.filter, t.wrap, t.control0);
-        if (shadow[u].enabled) shadow_mask |= 1u << u;
+        if (shadow[u].enabled) {
+            shadow_mask |= 1u << u;
+            if (shadow[u].unnormalized && g.res_scale_pct != 100u && t.width && t.height) {
+                for (u32 zi = 0; zi < g.n_zdepths; zi++) {
+                    if (g.zdepths[zi].location == t.location &&
+                        g.zdepths[zi].offset == t.offset && g.zdepths[zi].scaled) {
+                        shadow_unnorm_mask |= 1u << u;
+                        shadow_unnorm_dim[u][0] = t.width;
+                        shadow_unnorm_dim[u][1] = t.height;
+                        break;
+                    }
+                }
+            }
+        }
     }
     u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
     u32 gamma_units = 0;
@@ -2627,11 +2954,19 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     }
 
     /* An antialiased target is held at its sample grid; WPOS must still count
-     * pixels (rsx_fp_apply_wpos_grid). */
+     * pixels (rsx_fp_apply_wpos_grid). A resolution-scaled target additionally
+     * scales SV_POSITION back to guest coordinates (rsx_fp_apply_wpos_scale). */
     rsx_dsp_surface sf;
     rsx_dsp_get_surface(&g.rsx, &sf);
     const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
     const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
+    const int res_wpos_scaled = !fixed && target_surf && target_surf->scaled &&
+        target_surf->phys_w && target_surf->phys_h &&
+        (target_surf->phys_w != target_surf->w || target_surf->phys_h != target_surf->h);
+    const float wpos_inv[2] = {
+        res_wpos_scaled ? (float)target_surf->w / (float)target_surf->phys_w : 1.0f,
+        res_wpos_scaled ? (float)target_surf->h / (float)target_surf->phys_h : 1.0f,
+    };
 
     /* Identity: the vertex program's own bytes, the fragment program's
      * STRUCTURE (its inline constants are hoisted into the buffered block, so
@@ -2665,6 +3000,15 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
         if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
+        if (res_wpos_scaled) {
+            static const u32 rws_tag = 0x52575353u;   /* "SSWR" */
+            key = eng_fnv1a(&rws_tag, sizeof rws_tag, key);
+            key = eng_fnv1a(wpos_inv, sizeof wpos_inv, key);
+        }
+        if (shadow_unnorm_mask) {
+            key = eng_fnv1a(&shadow_unnorm_mask, sizeof shadow_unnorm_mask, key);
+            key = eng_fnv1a(shadow_unnorm_dim, sizeof shadow_unnorm_dim, key);
+        }
     }
     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
     key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
@@ -2711,6 +3055,13 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (fi > 0 && nconst != g.fp_constants.count) fi = -1;
         if (fi > 0 && wpos_scaled &&
             rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
+            fi = -1;
+        if (fi > 0 && res_wpos_scaled &&
+            rsx_fp_apply_wpos_scale(s_ps_hlsl, sizeof s_ps_hlsl, wpos_inv[0], wpos_inv[1]) < 0)
+            fi = -1;
+        if (fi > 0 && shadow_unnorm_mask &&
+            rsx_fp_apply_shadow_unnorm_dims(s_ps_hlsl, sizeof s_ps_hlsl, shadow_unnorm_mask,
+                                            (const u32 (*)[2])shadow_unnorm_dim) < 0)
             fi = -1;
         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
                                                 (const u32 (*)[3])unnorm_dim, cube_mask,
@@ -3440,15 +3791,17 @@ static void pd_write_surface(u32 slot, const char* path)
     case RSX_BE_FMT_R32F:          bpp = 4;  break;
     default: return;
     }
-    if (!s->handle || !s->w || !s->h || !g.be->readback) return;
-    u8* raw = (u8*)malloc((size_t)s->w * s->h * bpp);
-    u8* rgb = (u8*)malloc((size_t)s->w * s->h * 3u);
+    const u32 pw = s->phys_w ? s->phys_w : s->w;
+    const u32 ph = s->phys_h ? s->phys_h : s->h;
+    if (!s->handle || !pw || !ph || !g.be->readback) return;
+    u8* raw = (u8*)malloc((size_t)pw * ph * bpp);
+    u8* rgb = (u8*)malloc((size_t)pw * ph * 3u);
     FILE* f = (raw && rgb) ? fopen(path, "wb") : NULL;
     if (f) {
-        memset(raw, 0, (size_t)s->w * s->h * bpp);
+        memset(raw, 0, (size_t)pw * ph * bpp);
         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
-        g.be->readback(g.be->user, s->handle, 0, 0, s->w, s->h, raw, s->w * bpp);
-        for (size_t i = 0; i < (size_t)s->w * s->h; i++) {
+        g.be->readback(g.be->user, s->handle, 0, 0, pw, ph, raw, pw * bpp);
+        for (size_t i = 0; i < (size_t)pw * ph; i++) {
             const u8* p = raw + i * bpp;
             u8* o = rgb + i * 3u;
             if (s->fmt == RSX_BE_FMT_R8G8B8A8) {
@@ -3468,8 +3821,8 @@ static void pd_write_surface(u32 slot, const char* path)
                 o[0] = o[1] = o[2] = pd_unit(v);
             }
         }
-        fprintf(f, "P6\n%u %u\n255\n", s->w, s->h);
-        fwrite(rgb, 1, (size_t)s->w * s->h * 3u, f);
+        fprintf(f, "P6\n%u %u\n255\n", pw, ph);
+        fwrite(rgb, 1, (size_t)pw * ph * 3u, f);
         fclose(f);
     }
     free(raw);
@@ -3483,8 +3836,14 @@ static void pd_write_depth(u32 zslot, const char* path, float* lo_out, float* hi
     const eng_zdepth* z = &g.zdepths[zslot];
     *lo_out = *hi_out = -1.0f;
     if (!g.be->depth_readback || !z->handle) return;
-    const u32 w = z->used_w && z->used_w < z->w ? z->used_w : z->w;
-    const u32 h = z->used_h && z->used_h < z->h ? z->used_h : z->h;
+    const u32 gw = z->used_w && z->used_w < z->w ? z->used_w : z->w;
+    const u32 gh = z->used_h && z->used_h < z->h ? z->used_h : z->h;
+    u32 w = z->scaled ? eng_scale_coord(gw, z->w, z->phys_w) : gw;
+    u32 h = z->scaled ? eng_scale_coord(gh, z->h, z->phys_h) : gh;
+    if (!w) w = 1u;
+    if (!h) h = 1u;
+    if (w > z->phys_w) w = z->phys_w;
+    if (h > z->phys_h) h = z->phys_h;
     float* d = (float*)malloc((size_t)w * h * sizeof(float));
     u8* px = (u8*)malloc((size_t)w * h);
     FILE* f = (d && px) ? fopen(path, "wb") : NULL;
@@ -3845,7 +4204,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
     const u32 pipeline = eng_pipeline_get(&layout, &rs,
                                           eng_surface_format(sf.color_format),
-                                          n_targets, &pipeline_is_fixed, &tex_used,
+                                          n_targets, &g.surfaces[target],
+                                          &pipeline_is_fixed, &tex_used,
                                           &fp_hash);
     if (!pipeline) return;
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
@@ -3885,8 +4245,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
     /* The transform constant block, then the viewport epilogue the vertex
      * program's tail multiplies by: RSX window coordinates mapped into the
      * host's clip space (rsx_live_draw.c:6143-6156). */
-    const float W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
-    const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
+    u32 cw, ch;
+    eng_guest_canvas(&cw, &ch);
+    const eng_surface* tsurf = &g.surfaces[target];
+    const float W = sf.clip_w ? (float)sf.clip_w : (float)cw;
+    const float H = sf.clip_h ? (float)sf.clip_h : (float)ch;
     /* The guest viewport is in pixels; an antialiased surface's clip is in
      * samples (aa_sx x aa_sy per pixel), so map NDC over the pixel extent. */
     const float Wv = W / (float)sf.aa_sx;
@@ -3908,6 +4271,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
     {
         float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
         eng_point_row(ps);
+        if (tsurf->scaled && tsurf->h) {
+            const float pscale = (float)tsurf->phys_h / (float)tsurf->h;
+            ps[0] *= pscale;
+            ps[2] *= pscale;
+        }
         memcpy(g.vp_cb + (RSX_DSP_NUM_CONSTANTS + 2) * 16u, ps, sizeof ps);
     }
 
@@ -3957,12 +4325,20 @@ static void sink_end(void* user, const rsx_dispatch* r)
     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
-    g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
+    const float vp_w = (tsurf->scaled && tsurf->w)
+        ? W * ((float)tsurf->phys_w / (float)tsurf->w) : W;
+    const float vp_h = (tsurf->scaled && tsurf->h)
+        ? H * ((float)tsurf->phys_h / (float)tsurf->h) : H;
+    g.be->set_viewport(g.be->user, 0.0f, 0.0f, vp_w, vp_h);
 
     {
-        u32 sc[4];
-        eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, sc);
-        g.be->set_scissor(g.be->user, sc[0], sc[1], sc[2], sc[3]);
+        u32 sc[4], psc[4];
+        eng_scissor_rect(&sf, tsurf->w, tsurf->h, sc);
+        if (tsurf->scaled)
+            eng_scale_rect(sc, tsurf->w, tsurf->h, tsurf->phys_w, tsurf->phys_h, psc);
+        else
+            memcpy(psc, sc, sizeof psc);
+        g.be->set_scissor(g.be->user, psc[0], psc[1], psc[2], psc[3]);
     }
     /* Dynamic, and deliberately outside the pipeline key. */
     g.be->set_stencil_ref(g.be->user,
@@ -4068,9 +4444,12 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             const int part = eng_clear_rect(&sf, s->w, s->h, rc);
             if (!part) continue;
             if (part == 2 && g.be->clear_color_rect) {
-                eng_log_rect_clear("colour", rc, s->w, s->h);
+                u32 prc[4];
+                if (s->scaled) eng_scale_rect(rc, s->w, s->h, s->phys_w, s->phys_h, prc);
+                else           memcpy(prc, rc, sizeof prc);
+                eng_log_rect_clear("colour", prc, s->phys_w, s->phys_h);
                 g.be->clear_color_rect(g.be->user, s->handle, rgba,
-                                       rc[0], rc[1], rc[2], rc[3]);
+                                       prc[0], prc[1], prc[2], prc[3]);
             } else
                 g.be->clear_color(g.be->user, s->handle, rgba);
             wrote = 1;
@@ -4111,7 +4490,10 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                                 : (float)(zs >> 8) / 16777215.0f;
         const u32 handle = g.zdepths[zslot].handle;
         if (partial) {
-            eng_log_rect_clear("depth", rc, z->w, z->h);
+            u32 prc[4];
+            if (z->scaled) eng_scale_rect(rc, z->w, z->h, z->phys_w, z->phys_h, prc);
+            else           memcpy(prc, rc, sizeof prc);
+            eng_log_rect_clear("depth", prc, z->phys_w, z->phys_h);
             /* The rest of a target nothing initialised yet starts as the
              * first bind would leave it (sink_end). */
             if (!g.zdepths[zslot].cleared)
@@ -4120,7 +4502,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                                           1.0f, 0);
             g.be->clear_depth_stencil_rect(g.be->user, handle, flags, depth,
                                            z16 ? 0 : (u8)(zs & 0xFFu),
-                                           rc[0], rc[1], rc[2], rc[3]);
+                                           prc[0], prc[1], prc[2], prc[3]);
         } else {
             g.be->clear_depth_stencil(g.be->user, handle, flags,
                                       depth, z16 ? 0 : (u8)(zs & 0xFFu));
@@ -4259,6 +4641,21 @@ int rsx_draw_engine_init(u32 width, u32 height)
     if (!g.be) return -1;
     g.width  = width  ? width  : 1280;
     g.height = height ? height : 720;
+    if (s_res_scale_override_set) {
+        g.res_scale_pct = s_res_scale_override_pct;
+        g.res_scale_threshold = s_res_scale_override_thresh;
+    } else {
+        g.res_scale_pct = rsx_draw_engine_parse_resolution_scale(
+            getenv("PS3RECOMP_RSX_RES_SCALE"));
+        const char* te = getenv("PS3RECOMP_RSX_RES_SCALE_THRESHOLD");
+        if (te && *te) {
+            const long tv = strtol(te, NULL, 10);
+            g.res_scale_threshold = (tv >= 1 && tv <= (long)ENG_MAX_SURFACE_DIM)
+                ? (u32)tv : ENG_RES_SCALE_DEFAULT_THRESH;
+        } else {
+            g.res_scale_threshold = ENG_RES_SCALE_DEFAULT_THRESH;
+        }
+    }
     { const char* e = getenv("PS3RECOMP_ENG_TEXHASH_FULL");
       s_texhash_full_always = e && *e && strcmp(e, "0") != 0; }
     { const char* e = getenv("PS3RECOMP_ENG_DEPTH_VIA_GUEST");
@@ -4292,8 +4689,12 @@ int rsx_draw_engine_init(u32 width, u32 height)
     g.ready = 1;
     /* Display buffers the title registered before the backend came up. */
     cellGcm_replay_display_buffers_to_engine();
-    fprintf(stderr, "[rsx engine] register-file draw engine up (%ux%u)\n",
-            g.width, g.height);
+    if (g.res_scale_pct != 100u)
+        fprintf(stderr, "[rsx engine] register-file draw engine up (%ux%u, resolution scale %u%%, threshold %u)\n",
+                g.width, g.height, g.res_scale_pct, g.res_scale_threshold);
+    else
+        fprintf(stderr, "[rsx engine] register-file draw engine up (%ux%u)\n",
+                g.width, g.height);
     return 0;
 }
 
@@ -4320,6 +4721,9 @@ void rsx_draw_engine_shutdown(void)
     if (g.ready && g.be->shutdown) g.be->shutdown(g.be->user);
 
     rsx_draw_engine_set_guest_memory(NULL, NULL);
+    s_res_scale_override_set = 0;
+    s_res_scale_override_pct = 100u;
+    s_res_scale_override_thresh = ENG_RES_SCALE_DEFAULT_THRESH;
     free(dc.refs); free(dc.cuts); free(dc.verts); free(dc.immediate);
     rsx_vertex_remap_destroy(&dc.ref_remap);
     memset(&dc, 0, sizeof dc);
@@ -4422,9 +4826,11 @@ u32 rsx_draw_engine_readback_center(void)
     const u32 slot = g.last_present_surface;
     if (slot >= g.n_surfaces) return 0;
     const eng_surface* s = &g.surfaces[slot];
-    if (!s->handle || s->fmt != RSX_BE_FMT_R8G8B8A8 || !s->w || !s->h) return 0;
+    const u32 pw = s->phys_w ? s->phys_w : s->w;
+    const u32 ph = s->phys_h ? s->phys_h : s->h;
+    if (!s->handle || s->fmt != RSX_BE_FMT_R8G8B8A8 || !pw || !ph) return 0;
     u8 px[4] = { 0, 0, 0, 0 };
-    g.be->readback(g.be->user, s->handle, s->w / 2u, s->h / 2u, 1, 1, px, 4);
+    g.be->readback(g.be->user, s->handle, pw / 2u, ph / 2u, 1, 1, px, 4);
     /* Decoded rows are R,G,B,A; the guest's own clear colour is A8R8G8B8, and
      * a host comparing the two wants them in the same order. */
     return ((u32)px[3] << 24) | ((u32)px[0] << 16) |

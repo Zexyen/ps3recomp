@@ -49,6 +49,15 @@
  *   PS3RECOMP_RSX_ENGINE=dispatch|vtable
  *                             pick the path explicitly (the engine's own
  *                             switch, shared with the Metal backend).
+ *   PS3RECOMP_RSX_RES_SCALE=<res|pct|mult>
+ *                             internal RSX render resolution scale on the draw
+ *                             engine path: resolution (720p, 1080p, 1440p,
+ *                             2160p, 4K, 2880p, 5K), percentage (50..400), or
+ *                             multiplier (1.5x, 2x, 3x). Default 720p (100%).
+ *   PS3RECOMP_RSX_RES_SCALE_THRESHOLD=<px>
+ *                             minimum guest surface width and height to scale
+ *                             (default 16; smaller targets and main-memory
+ *                             CPU-readback surfaces stay at native resolution).
  */
 
 #ifndef PS3RECOMP_RSX_VULKAN_BACKEND_H

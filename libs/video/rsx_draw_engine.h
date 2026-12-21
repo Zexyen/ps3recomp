@@ -322,6 +322,11 @@ typedef struct rsx_draw_backend {
      * Returns dst, or 0 when the backend cannot (the engine then takes a new
      * snapshot). */
     u32  (*depth_snapshot_into)(void* user, u32 depth, u32 dst);
+
+    /* Optional. Largest 2D target dimension (width or height) the backend can
+     * allocate; 0 uses the engine's default ceiling (8192). Resolution scaling
+     * clamps / falls back to native size rather than exceeding this limit. */
+    u32 max_target_dim;
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -341,6 +346,19 @@ void rsx_draw_engine_set_default(int on);
 /* A runner with its own RSX IO map supplies its address resolver before init.
  * NULL restores the toolkit's cellGcm mapping. */
 void rsx_draw_engine_set_guest_memory(rsx_vertex_guest_ptr_fn reader, void* user);
+
+/* Internal RSX render resolution scaling (percentage: 100 = native 720p,
+ * 150 = 1080p, 200 = 1440p, 300 = 4K/2160p, 400 = 5K/2880p).
+ * Surfaces in VRAM (and registered display buffers) whose guest width and
+ * height are both >= threshold (default 16) are rendered at scaled host
+ * dimensions; main-memory CPU-readback targets and tiny reduction buffers stay
+ * at native resolution. When not set programmatically, init reads
+ * PS3RECOMP_RSX_RES_SCALE (e.g. "1080p", "1440p", "2160p", "4K", "200%", "2x")
+ * and PS3RECOMP_RSX_RES_SCALE_THRESHOLD. */
+void rsx_draw_engine_set_resolution_scale(u32 scale_pct, u32 threshold);
+u32  rsx_draw_engine_resolution_scale(void);
+u32  rsx_draw_engine_resolution_scale_threshold(void);
+u32  rsx_draw_engine_parse_resolution_scale(const char* str);
 
 int  rsx_draw_engine_init(u32 width, u32 height);
 void rsx_draw_engine_shutdown(void);
