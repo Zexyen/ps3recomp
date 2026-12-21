@@ -1037,7 +1037,13 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
     return 0;
 }
 #else
-static void* spu_async_thread(void* p) { spu_async_run((spu_async_job*)p); return NULL; }
+static void* spu_async_thread(void* p)
+{
+    spu_async_job* j = (spu_async_job*)p;
+    ps3_thread_name("spu-img%d", j ? j->image_id : -1);
+    spu_async_run(j);
+    return NULL;
+}
 
 /* PS3RECOMP_SPU_TASK_POOL=1 (opt-in, POSIX): run async SPU tasks on reused
  * host threads instead of one new detached thread per task. Every task still

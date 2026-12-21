@@ -114,6 +114,13 @@ void rsx_vertex_fetch_plan_init(
 void rsx_vertex_fetch_plan_prepare(
     rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count);
 
+/* Same as rsx_vertex_fetch_plan_prepare, but accepts a precomputed
+ * [plain_first, plain_last] range for plain per-vertex attributes when the
+ * caller already tracked min/max element indices during index decoding. */
+void rsx_vertex_fetch_plan_prepare_range(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    int have_plain_range, u32 plain_first, u32 plain_last);
+
 /* Fetch one compact vertex in layout order.  Disabled attributes use their
  * RSX current/default value.  Enabled non-position attributes retain the
  * legacy fallback-to-default behavior on an unsupported/invalid fetch; an

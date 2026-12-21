@@ -43,6 +43,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <time.h>
+#endif
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 
@@ -157,10 +160,33 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
 SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
 void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
 
+static uint64_t spurs_prof_now_ns(void)
+{
+#if defined(_WIN32)
+    return 0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static int spurs_prof_on(void)
+{
+    static int s_on = -1;
+    if (s_on < 0) {
+        const char* e = getenv("VENIDE_PERF");
+        s_on = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return s_on;
+}
+
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size)
 {
     if (!entry || !job_ea) return -1;
+    const int prof = spurs_prof_on();
+    const uint64_t pt0 = prof ? spurs_prof_now_ns() : 0;
 
     /* ---- descriptor ---------------------------------------------------- */
     uint32_t ea_bin   = (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~1ull);
@@ -444,7 +470,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * and trips its parameter guard, which HALTS -- ending the run. So the
      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
      * noise, not a failure: the job's real work finished before the jump. */
+    const uint64_t pt1 = prof ? spurs_prof_now_ns() : 0;
     spu_run_with_halt(entry, ctxp);
+    const uint64_t pt2 = prof ? spurs_prof_now_ns() : 0;
 
     if (verify_ro && size_bin > 0x400u &&
         memcmp(vm_base + ea_bin + 0x30u, "JOBCRT Ver13", 12) == 0) {
@@ -520,5 +548,29 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * lock-free while keeping coh_listed=1 so the next job avoids taking
      * spu_lockline_lock on GETLLAR and exit. */
     spu_coh_clear_reservation(ctxp);
+    if (prof) {
+        const uint64_t pt3 = spurs_prof_now_ns();
+        static volatile uint64_t s_j_cnt, s_j_setup, s_j_exec, s_j_tear, s_j_t0;
+        __atomic_fetch_add(&s_j_cnt,   1,         __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_j_setup, pt1 - pt0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_j_exec,  pt2 - pt1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_j_tear,  pt3 - pt2, __ATOMIC_RELAXED);
+        uint64_t t0 = __atomic_load_n(&s_j_t0, __ATOMIC_RELAXED);
+        if (!t0) {
+            __atomic_compare_exchange_n(&s_j_t0, &t0, pt3, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        } else if (pt3 - t0 >= 5000000000ull &&
+                   __atomic_compare_exchange_n(&s_j_t0, &t0, pt3, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            uint64_t c = __atomic_exchange_n(&s_j_cnt,   0, __ATOMIC_RELAXED);
+            uint64_t s = __atomic_exchange_n(&s_j_setup, 0, __ATOMIC_RELAXED);
+            uint64_t x = __atomic_exchange_n(&s_j_exec,  0, __ATOMIC_RELAXED);
+            uint64_t r = __atomic_exchange_n(&s_j_tear,  0, __ATOMIC_RELAXED);
+            fprintf(stderr,
+                "[spu/job-prof] %.1fs: jobs=%llu | setup=%.0fms (%.1fus) exec=%.0fms (%.1fus) tear=%.0fms (%.1fus)\n",
+                (double)(pt3 - t0) * 1e-9, (unsigned long long)c,
+                (double)s * 1e-6, c ? (double)s / (double)c * 1e-3 : 0.0,
+                (double)x * 1e-6, c ? (double)x / (double)c * 1e-3 : 0.0,
+                (double)r * 1e-6, c ? (double)r / (double)c * 1e-3 : 0.0);
+        }
+    }
     return 0;
 }

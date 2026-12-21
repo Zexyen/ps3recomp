@@ -426,6 +426,17 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # the runtime's existing ISA requirement so their fast path agrees.
         target_compile_options(ps3recomp_runtime PUBLIC -msse4.1)
     endif()
+    # Aggressive optimization on the hottest RSX/SPU inner-loop files in
+    # non-Debug builds (vertex fetch/remap, draw engine, Vulkan batching, SPU
+    # channel/coherency dispatch).
+    set_source_files_properties(
+        libs/video/rsx_vertex_compact.c
+        libs/video/rsx_draw_engine.c
+        libs/video/rsx_vulkan_backend.c
+        runtime/spu/spu_channels.c
+        runtime/spu/spu_coherency.c
+        PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>"
+    )
 elseif(MSVC)
     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
     #

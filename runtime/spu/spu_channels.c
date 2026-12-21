@@ -797,7 +797,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->image_id, (uint32_t)ctx->pc, ea);
       } }
     switch (cmd) {
-    case MFC_GETLLAR_CMD:
+    case MFC_GETLLAR_CMD: {
         /* Lockstep tick: a guest GETLLAR..PUTLLC poll loop is intra-function
          * (all gotos), so it never crosses the SPU_DRAIN tick site -- without a
          * tick here a polling SPU would hold the run token forever while the
@@ -817,34 +817,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
             spu_coh_reserve(ctx, ea);
         }
 
-        /* ONE read of guest memory, then the snapshot from that copy.
-         *
-         * This used to memcpy from `mem` twice -- once to the local store, once
-         * to resv_line -- and a PPU store landing BETWEEN the two reads gave the
-         * SPU a stale line and a fresh snapshot. That is a permanent deadlock,
-         * and it is the one this port spent a session chasing: the SPU compares
-         * its (stale) copy, finds produced == consumed, and sleeps on
-         * MFC_LLR_LOST_EVENT; spu_resv_lost_poll then compares memory against a
-         * snapshot that ALREADY has the new value, finds no difference, and
-         * never raises the event. Measured at a freeze: mirror 0x9E, snapshot
-         * 0x9F, memory 0x9F, and the SPU polling rchcnt 1.6 billion times.
-         *
-         * Hardware cannot produce that state: GETLLAR is a single atomic
-         * 128-byte read, so the reserved data and the reservation come from the
-         * same instant. Copying the snapshot from `ls` restores that property,
-         * and a store that lands after the read now leaves BOTH stale -- which
-         * is what makes the lost-reservation event fire. */
+        /* ONE read of guest memory, then the snapshot from that copy. */
         memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
-        /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
-         * single atomic 128-byte read, so the reserved data and the reservation
-         * come from the same instant. Reading guest memory twice lets a PPU store
-         * land between them, leaving the SPU a STALE line and a FRESH snapshot --
-         * and then both halves of the wait fail: the SPU compares its stale copy,
-         * sees produced == consumed and sleeps on MFC_LLR_LOST_EVENT, while the
-         * reservation poll compares memory against a snapshot that already holds
-         * the new value, finds no difference, and never raises the event. Nobody
-         * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
-         * stale, which is exactly what makes the lost-reservation event fire. */
         memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
@@ -905,9 +879,11 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
           } }
         }
         return 1;
+    }
 
     case MFC_PUTLLC_CMD:
-        g_spu_putllc_count++;   /* run-scoped delta read by the PM flow trace */
+        if (__builtin_expect(spu_atomic_diag_any(), 0))
+            g_spu_putllc_count++;   /* run-scoped delta read by the PM flow trace */
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (__builtin_expect(b != 0, 0) && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
@@ -1130,6 +1106,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                              ctx->dec_base_ns = spu_host_ns();              break;
     case SPU_WrEventMask:    ctx->event_mask = v;                           break; /* WrEventMask */
     case SPU_WrEventAck:
+        if (!v) break;
         /* Under the lock-line lock, because every producer of the LR bit sets
          * it under that lock: the PPU coherent store, and a peer SPU's PUTLLC,
          * PUTLLUC or plain PUT. A bare read-modify-write here can read
@@ -1352,7 +1329,8 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             (unsigned long long)s_c[8],(unsigned long long)s_c[9]); } }
 
     if (channel_is_mfc(channel)) {
-        v = mfc_channel_read(mfc_for(ctx), ctx, channel);
+        /* mfc_channel_read only touches ctx fields; skip mfc_for(ctx). */
+        v = mfc_channel_read(NULL, ctx, channel);
         return spu_make_preferred_u32(v);
     }
 
@@ -1385,13 +1363,16 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
         if (!ctx->dec_base_ns) ctx->dec_base_ns = spu_host_ns();
         uint64_t elapsed = spu_host_ns() - ctx->dec_base_ns;
         /* Split seconds from the remainder before scaling: elapsed_ns * 79.8M
-         * overflows 64 bits 231 s after the base stamp, and a context that
-         * never writes its decrementer (the SPURS kernel's) keeps the stamp
-         * from boot, so every timed loop on that SPU saw the counter jump
-         * forward by ~16 s of ticks at 231 s, 462 s, 693 s... */
+         * overflows 64 bits 231 s after the base stamp. On 64-bit targets with
+         * __uint128_t, multiply by floor(2^64 * 79800000 / 1e9) + 1 to avoid
+         * two 64-bit divisions on every SPU_RdDec poll. */
+#if defined(__SIZEOF_INT128__)
+        uint32_t ticks = (uint32_t)(((unsigned __int128)elapsed * 1472053103667462472ull) >> 64);
+#else
         const uint64_t secs = elapsed / 1000000000ull, rem = elapsed % 1000000000ull;
         uint32_t ticks   = (uint32_t)(secs * SPU_DECREMENTER_HZ +
                                       (rem * SPU_DECREMENTER_HZ) / 1000000000ull);
+#endif
         v = ctx->decrementer - ticks;
         break;
     }

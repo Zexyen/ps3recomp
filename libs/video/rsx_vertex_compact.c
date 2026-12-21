@@ -207,7 +207,8 @@ void rsx_vertex_fetch_plan_init(
     plan->divider_mask = rsx_dsp_reg(rsx, 0x1FC0);
     plan->guest_ptr = guest_ptr;
     plan->guest_user = guest_user;
-    for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
+    for (u32 slot = 0; slot < layout->count; slot++) {
+        const u32 attr = layout->attrs[slot];
         rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
         rsx_dsp_get_vertex_attr(rsx, attr, &fetch->desc);
         fetch->elem_size =
@@ -254,14 +255,22 @@ void rsx_vertex_fetch_plan_set_inline(
 void rsx_vertex_fetch_plan_prepare(
     rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
 {
+    rsx_vertex_fetch_plan_prepare_range(plan, refs, count, 0, 0, 0);
+}
+
+void rsx_vertex_fetch_plan_prepare_range(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    int have_plain_range, u32 plain_first_in, u32 plain_last_in)
+{
     if (!plan)
         return;
     /* Ordinary per-vertex attributes (rsx_vertex_freq_plain) all span the same
      * elements: find them once for the draw instead of once per attribute.
      * The per-attribute walk was 2.2 ms of the RSX thread a frame in
      * inFAMOUS 2's New Marais. */
-    int plain_known = 0;
-    u32 plain_first = UINT_MAX, plain_last = 0;
+    int plain_known = have_plain_range != 0;
+    u32 plain_first = plain_known ? plain_first_in : UINT_MAX;
+    u32 plain_last = plain_known ? plain_last_in : 0;
     for (u32 slot = 0; slot < plan->layout.count; slot++) {
         const u32 attr = plan->layout.attrs[slot];
         rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
@@ -448,15 +457,14 @@ int rsx_vertex_fetch_many(
                 u8* dst = out + slot * 16u;
 #if defined(__SSE4_1__)
                 const __m128i bswap32 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, -1,-1,-1,-1);
+                const __m128i one_w   = _mm_setr_epi32(0, 0, 0, 0x3F800000);
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
                     __m128i lo = _mm_loadl_epi64((const __m128i*)src);
                     u32 w2; memcpy(&w2, src + 8, 4);
-                    __m128i v3 = _mm_shuffle_epi8(_mm_insert_epi32(lo, (int)w2, 2), bswap32);
-                    float* v = (float*)dst;
-                    _mm_storeu_si128((__m128i*)v, v3);
-                    v[3] = 1.0f;
+                    __m128i v3 = _mm_or_si128(_mm_shuffle_epi8(_mm_insert_epi32(lo, (int)w2, 2), bswap32), one_w);
+                    _mm_storeu_si128((__m128i*)dst, v3);
                 }
 #else
                 for (u32 i = 0; i < count; i++, dst += stride) {
@@ -492,6 +500,16 @@ int rsx_vertex_fetch_many(
 #endif
             } else if (fast_plain && n == 2u) {
                 u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128i bswap32 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, -1,-1,-1,-1, -1,-1,-1,-1);
+                const __m128i one_w   = _mm_setr_epi32(0, 0, 0, 0x3F800000);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    __m128i v2 = _mm_or_si128(_mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)src), bswap32), one_w);
+                    _mm_storeu_si128((__m128i*)dst, v2);
+                }
+#else
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
@@ -501,6 +519,7 @@ int rsx_vertex_fetch_many(
                     v[2] = 0.0f;
                     v[3] = 1.0f;
                 }
+#endif
             } else {
                 RSX_FETCH_LOOP(v[c] = rsx_compact_be_f32(src + c * 4))
             }
@@ -555,12 +574,12 @@ int rsx_vertex_fetch_many(
             if (fast_plain && n == 4u) {
                 u8* dst = out + slot * 16u;
 #if defined(__SSE4_1__)
-                const __m128 scale = _mm_set1_ps(1.0f / 255.0f);
+                const __m128 divisor = _mm_set1_ps(255.0f);
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
                     u32 w; memcpy(&w, src, 4);
-                    __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)w))), scale);
+                    __m128 f = _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)w))), divisor);
                     _mm_storeu_ps((float*)dst, f);
                 }
 #else
@@ -568,14 +587,14 @@ int rsx_vertex_fetch_many(
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
                     float* v = (float*)dst;
-                    v[0] = (float)src[0] * (1.0f / 255.0f);
-                    v[1] = (float)src[1] * (1.0f / 255.0f);
-                    v[2] = (float)src[2] * (1.0f / 255.0f);
-                    v[3] = (float)src[3] * (1.0f / 255.0f);
+                    v[0] = (float)src[0] / 255.0f;
+                    v[1] = (float)src[1] / 255.0f;
+                    v[2] = (float)src[2] / 255.0f;
+                    v[3] = (float)src[3] / 255.0f;
                 }
 #endif
             } else {
-                RSX_FETCH_LOOP(v[c] = (float)src[c] * (1.0f / 255.0f))
+                RSX_FETCH_LOOP(v[c] = (float)src[c] / 255.0f)
             }
             break;
         case RSX_VTX_TYPE_UINT8:
@@ -608,37 +627,51 @@ int rsx_vertex_fetch_many(
                 u8* dst = out + slot * 16u;
 #if defined(__SSE4_1__)
                 const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, -1,-1,-1,-1,-1,-1,-1,-1);
-                const __m128 scale = _mm_set1_ps(1.0f / 32767.0f);
+                const __m128 divisor = _mm_set1_ps(32767.0f);
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
                     __m128i s = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)src), bswap16);
-                    _mm_storeu_ps((float*)dst, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(s)), scale));
+                    _mm_storeu_ps((float*)dst, _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(s)), divisor));
                 }
 #else
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
                     float* v = (float*)dst;
-                    v[0] = (float)(s16)((src[0] << 8) | src[1]) * (1.0f / 32767.0f);
-                    v[1] = (float)(s16)((src[2] << 8) | src[3]) * (1.0f / 32767.0f);
-                    v[2] = (float)(s16)((src[4] << 8) | src[5]) * (1.0f / 32767.0f);
-                    v[3] = (float)(s16)((src[6] << 8) | src[7]) * (1.0f / 32767.0f);
+                    v[0] = (float)(s16)((src[0] << 8) | src[1]) / 32767.0f;
+                    v[1] = (float)(s16)((src[2] << 8) | src[3]) / 32767.0f;
+                    v[2] = (float)(s16)((src[4] << 8) | src[5]) / 32767.0f;
+                    v[3] = (float)(s16)((src[6] << 8) | src[7]) / 32767.0f;
                 }
 #endif
             } else if (fast_plain && n == 2u) {
                 u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, -1,-1,-1,-1, -1,-1,-1,-1, -1,-1,-1,-1);
+                const __m128  divisor = _mm_setr_ps(32767.0f, 32767.0f, 1.0f, 1.0f);
+                const __m128  one_w   = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    u32 w; memcpy(&w, src, 4);
+                    __m128i s = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)w), bswap16);
+                    __m128 f = _mm_add_ps(_mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(s)), divisor), one_w);
+                    _mm_storeu_ps((float*)dst, f);
+                }
+#else
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
                     float* v = (float*)dst;
-                    v[0] = (float)(s16)((src[0] << 8) | src[1]) * (1.0f / 32767.0f);
-                    v[1] = (float)(s16)((src[2] << 8) | src[3]) * (1.0f / 32767.0f);
+                    v[0] = (float)(s16)((src[0] << 8) | src[1]) / 32767.0f;
+                    v[1] = (float)(s16)((src[2] << 8) | src[3]) / 32767.0f;
                     v[2] = 0.0f;
                     v[3] = 1.0f;
                 }
+#endif
             } else {
-                RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]) * (1.0f / 32767.0f))
+                RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]) / 32767.0f)
             }
             break;
         case RSX_VTX_TYPE_SINT16:
@@ -647,6 +680,26 @@ int rsx_vertex_fetch_many(
         case RSX_VTX_TYPE_CMP32:
             if (fast_plain) {
                 u8* dst = out + slot * 16u;
+#if defined(__SSE4_1__)
+                const __m128 divisor = _mm_setr_ps(1023.0f, 1023.0f, 511.0f, 1.0f);
+                const __m128 one_w   = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+                for (u32 i = 0; i < count; i++, dst += stride) {
+                    const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+                    const u8* src = base + (u64)(el - first) * fstride;
+                    u32 word;
+                    memcpy(&word, src, 4);
+#if defined(__GNUC__) || defined(__clang__)
+                    word = __builtin_bswap32(word);
+#else
+                    word = ((u32)src[0] << 24) | ((u32)src[1] << 16) | ((u32)src[2] << 8) | (u32)src[3];
+#endif
+                    const s32 x = ((s32)(word << 21)) >> 21;
+                    const s32 y = ((s32)(word << 10)) >> 21;
+                    const s32 z = ((s32)word) >> 22;
+                    __m128i iv = _mm_setr_epi32(x, y, z, 0);
+                    _mm_storeu_ps((float*)dst, _mm_add_ps(_mm_div_ps(_mm_cvtepi32_ps(iv), divisor), one_w));
+                }
+#else
                 for (u32 i = 0; i < count; i++, dst += stride) {
                     const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
                     const u8* src = base + (u64)(el - first) * fstride;
@@ -661,11 +714,12 @@ int rsx_vertex_fetch_many(
                     const s32 y = ((s32)(word << 10)) >> 21;
                     const s32 z = ((s32)word) >> 22;
                     float* v = (float*)dst;
-                    v[0] = (float)x * (1.0f / 1023.0f);
-                    v[1] = (float)y * (1.0f / 1023.0f);
-                    v[2] = (float)z * (1.0f / 511.0f);
+                    v[0] = (float)x / 1023.0f;
+                    v[1] = (float)y / 1023.0f;
+                    v[2] = (float)z / 511.0f;
                     v[3] = 1.0f;
                 }
+#endif
             } else {
                 for (u32 i = 0; i < count; i++) {
                     float* v = (float*)(out + (size_t)i * stride + slot * 16u);
@@ -688,9 +742,9 @@ int rsx_vertex_fetch_many(
                     const s32 x = ((s32)(word << 21)) >> 21;
                     const s32 y = ((s32)(word << 10)) >> 21;
                     const s32 z = ((s32)word) >> 22;
-                    v[0] = (float)x * (1.0f / 1023.0f);
-                    v[1] = (float)y * (1.0f / 1023.0f);
-                    v[2] = (float)z * (1.0f / 511.0f);
+                    v[0] = (float)x / 1023.0f;
+                    v[1] = (float)y / 1023.0f;
+                    v[2] = (float)z / 511.0f;
                     v[3] = 1.0f;
                 }
             }
@@ -736,43 +790,48 @@ int rsx_vertex_remap_build(
         remap->occurrence_capacity = count;
     }
 
-    /* Fast direct-indexed path for compact local vertex indices (the 99% case
-     * on Edge Geometry / standard indexed meshes): constant base_index and all
-     * vertex_ids < 8192 avoid 64-bit hash multiplies and L2 cache misses. */
+    /* Fast single-pass direct-indexed path for compact local vertex indices
+     * (the 99% case on Edge Geometry / standard indexed meshes): constant
+     * base_index and all vertex_ids < 16384 avoid 64-bit hash multiplies and
+     * L2 cache misses. Speculatively executes in one pass and only falls back
+     * to the hash table if an out-of-range vid or differing base_index appears
+     * (restoring refs[] from occurrence_to_unique before fallback). */
     {
+        static u32 s_dir_gen[16384];
+        static u32 s_dir_val[16384];
+        static u32 s_dir_cur = 0;
+        if (++s_dir_cur == 0u) {
+            memset(s_dir_gen, 0, sizeof(s_dir_gen));
+            s_dir_cur = 1u;
+        }
         const u32 base0 = refs[0].base_index;
-        int direct_ok = 1;
-        for (u32 i = 0; i < count; i++) {
-            if (refs[i].base_index != base0 || refs[i].vertex_id >= 8192u) {
-                direct_ok = 0;
+        const u32 gen = s_dir_cur;
+        u32* occ = remap->occurrence_to_unique;
+        u32 unique = 0;
+        u32 i = 0;
+        for (; i < count; i++) {
+            const u32 vid = refs[i].vertex_id;
+            if (__builtin_expect(refs[i].base_index != base0 || vid >= 16384u, 0))
                 break;
+            if (s_dir_gen[vid] != gen) {
+                s_dir_gen[vid] = gen;
+                s_dir_val[vid] = unique;
+                refs[unique].vertex_id = vid;
+                refs[unique].base_index = base0;
+                occ[i] = unique++;
+            } else {
+                occ[i] = s_dir_val[vid];
             }
         }
-        if (direct_ok) {
-            static u32 s_dir_gen[8192];
-            static u32 s_dir_val[8192];
-            static u32 s_dir_cur = 0;
-            if (++s_dir_cur == 0u) {
-                memset(s_dir_gen, 0, sizeof(s_dir_gen));
-                s_dir_cur = 1u;
-            }
-            const u32 gen = s_dir_cur;
-            u32* occ = remap->occurrence_to_unique;
-            u32 unique = 0;
-            for (u32 i = 0; i < count; i++) {
-                const u32 vid = refs[i].vertex_id;
-                if (s_dir_gen[vid] != gen) {
-                    s_dir_gen[vid] = gen;
-                    s_dir_val[vid] = unique;
-                    refs[unique].vertex_id = vid;
-                    refs[unique].base_index = base0;
-                    occ[i] = unique++;
-                } else {
-                    occ[i] = s_dir_val[vid];
-                }
-            }
+        if (__builtin_expect(i == count, 1)) {
             *unique_count = unique;
             return 1;
+        }
+        /* Rare fallback: restore compacted prefix refs[0..i-1] back to original
+         * order using occ[] and unique refs[0..unique-1]. Walk backward so we
+         * never overwrite a unique entry before reading it (occ[k] <= k). */
+        for (u32 k = i; k-- > 0;) {
+            refs[k] = refs[occ[k]];
         }
     }
 
