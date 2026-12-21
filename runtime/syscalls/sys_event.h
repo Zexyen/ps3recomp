@@ -70,6 +70,8 @@ typedef struct sys_event_queue_info {
      * destroy while receivers wait, and a FORCE destroy wakes them with
      * ECANCELED and has to let them leave before the slot can be reused. */
     int          waiters;
+    uint64_t     waiter_keys[32];
+    int          waiter_key_n;
 
 #ifdef _WIN32
     CRITICAL_SECTION lock;

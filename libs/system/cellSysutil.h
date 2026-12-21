@@ -90,8 +90,12 @@ extern "C" {
 #define CELL_SYSUTIL_MAX_CALLBACKS  4
 
 /* BGM playback */
-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP     0
-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY     1
+/* BGM playback status (CellSysutilBgmPlaybackStatus.playerState):
+ * Sony PS3 SDK sysutil_bgmplayback.h defines PLAY=0, STOP=1. Reversing these
+ * made FMOD's BGM status query thread think XMB custom music was playing and
+ * mute all game audio. */
+#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY     0
+#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP     1
 #define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PAUSE    2
 
 /* System cache path size */

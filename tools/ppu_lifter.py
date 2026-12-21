@@ -4468,11 +4468,15 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
             # A "start" the previous instruction falls into is a split point,
             # not an entry (GH3 0x0076571C: find_functions cut a 0x440-frame
             # function in two, and the switch base register is loaded in the
-            # first half). Keep walking back to a start that follows a
-            # terminator.
+            # first half). Likewise, a start immediately after a `bctr` (often
+            # the inline `.word` jump table itself, e.g. ACV 0x0021A508 after
+            # 0x0021A504 bctr) is mid-function, not a new function prologue.
+            # Keep walking back to a start that follows a real function exit
+            # and does not begin with inline table data.
             while k > 0:
                 j = _bisect.bisect_left(_addrs, func_starts[k])
-                if j == 0 or all_insns[j - 1].mnemonic in ('b', 'blr', 'bctr', 'ba'):
+                if j == 0 or (all_insns[j - 1].mnemonic in ('b', 'blr', 'ba')
+                              and all_insns[j].mnemonic != '.word'):
                     break
                 k -= 1
             if k >= 0:

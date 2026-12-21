@@ -3,6 +3,7 @@
  */
 
 #include "sys_event.h"
+#include "sys_ppu_thread.h"
 #include "sys_ppu_thread.h"         /* ppu_thread_note_block */
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
@@ -448,6 +449,39 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id)
 static int s_ps3_waitbt = -1, s_ydkj_sputask = -1, s_ydkj_spurs_ready = -1, s_ydkj_fakecomplete = -1, s_ydkj_hle_draw = -1;
 
 /* The receive path proper, run with the queue pinned. */
+static uint64_t evt_waiter_key(const ppu_context* ctx)
+{
+    uint64_t tid = ctx ? ctx->thread_id : 0;
+    int32_t prio = (tid == 1) ? 1000 : 1001;
+    if (tid >= 1 && tid <= PPU_THREAD_MAX && g_ppu_threads[tid - 1].state != 0)
+        prio = g_ppu_threads[tid - 1].priority;
+    return (((uint64_t)(uint32_t)prio) << 32) | (tid & 0xFFFFFFFFu);
+}
+
+static void evt_waiter_push(sys_event_queue_info* q, uint64_t key)
+{
+    if (q->waiter_key_n < 32)
+        q->waiter_keys[q->waiter_key_n++] = key;
+}
+
+static void evt_waiter_pop(sys_event_queue_info* q, uint64_t key)
+{
+    for (int i = 0; i < q->waiter_key_n; i++) {
+        if (q->waiter_keys[i] == key) {
+            q->waiter_keys[i] = q->waiter_keys[--q->waiter_key_n];
+            return;
+        }
+    }
+}
+
+static int evt_waiter_is_min(const sys_event_queue_info* q, uint64_t key)
+{
+    for (int i = 0; i < q->waiter_key_n; i++) {
+        if (q->waiter_keys[i] < key) return 0;
+    }
+    return 1;
+}
+
 static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info* q,
                                           uint32_t queue_id, uint32_t event_addr,
                                           uint64_t timeout_us);
@@ -755,10 +789,13 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
         pthread_mutex_unlock(&q->lock);
         return (int64_t)(int32_t)CELL_ESRCH;
     }
+    const uint64_t my_key = evt_waiter_key(ctx);
     q->waiters++;                       /* see the _WIN32 branch */
+    evt_waiter_push(q, my_key);
 
     if (timeout_us == 0) {
-        while (q->count == 0 && q->active && !q->cancelled) {
+        while (q->active && !q->cancelled &&
+               (q->count == 0 || (q->waiter_key_n > 1 && !evt_waiter_is_min(q, my_key)))) {
             pthread_cond_wait(&q->not_empty, &q->lock);
         }
     } else {
@@ -770,9 +807,11 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000L;
         }
-        while (q->count == 0 && q->active && !q->cancelled) {
+        while (q->active && !q->cancelled &&
+               (q->count == 0 || (q->waiter_key_n > 1 && !evt_waiter_is_min(q, my_key)))) {
             int rc = pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
             if (rc == ETIMEDOUT && q->count == 0) {
+                evt_waiter_pop(q, my_key);
                 q->waiters--;
                 pthread_mutex_unlock(&q->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -781,16 +820,19 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
     }
 
     if (!q->active) {                   /* FORCE-destroyed while waiting */
+        evt_waiter_pop(q, my_key);
         q->waiters--;
         pthread_mutex_unlock(&q->lock);
         return (int64_t)(int32_t)CELL_ECANCELED;
     }
     if (q->count == 0 && q->cancelled) {
+        evt_waiter_pop(q, my_key);
         q->waiters--;
         pthread_mutex_unlock(&q->lock);
         return (int64_t)(int32_t)CELL_ECANCELED;
     }
     if (q->count == 0) {
+        evt_waiter_pop(q, my_key);
         q->waiters--;
         pthread_mutex_unlock(&q->lock);
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -800,7 +842,10 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
     q->head = (q->head + 1) % q->capacity;
     q->count--;
 
+    evt_waiter_pop(q, my_key);
     q->waiters--;
+    if (q->count > 0 && q->waiters > 0)
+        pthread_cond_broadcast(&q->not_empty);
     pthread_mutex_unlock(&q->lock);
 #endif
 
@@ -1026,7 +1071,10 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
     WakeConditionVariable(&q->not_empty);
     LeaveCriticalSection(&q->lock);
 #else
-    pthread_cond_signal(&q->not_empty);
+    if (q->waiters > 1)
+        pthread_cond_broadcast(&q->not_empty);
+    else
+        pthread_cond_signal(&q->not_empty);
     pthread_mutex_unlock(&q->lock);
 #endif
 
