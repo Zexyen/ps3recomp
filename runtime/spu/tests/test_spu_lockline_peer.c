@@ -899,6 +899,63 @@ static void test_producer_keeps_peer_event(unsigned bit)
 }
 
 /* ===========================================================================
+ * PS3RECOMP_SPU_NOOP_COMMIT: a PUTLLC of the bytes the line already holds
+ * ===========================================================================*/
+static int g_commit_hooks;
+static void count_commit_hook(uint32_t line) { (void)line; g_commit_hooks++; }
+
+/* A line of its own: reset_pair() forgets a count its contexts still hold on
+ * LINE_A, and a leaked count (correctly) keeps the line off the quiet path. */
+#define LINE_H   0x00020900u
+
+static void test_unchanged_commit(void)
+{
+    const int fast = spu_noop_commit_enabled() && spu_coh_live_enabled();
+    g_spu_line_commit_hook = count_commit_hook;
+
+    reset_pair();
+    TEST("an unchanged commit succeeds, and is quiet when nobody else holds the line");
+    g_commit_hooks = 0;
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_GETLLAR_CMD);
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_PUTLLC_CMD);
+    CHECK_EQ_U32(g_a.atomic_stat, 0);
+    CHECK(g_a.resv_valid == 0 && !g_a.coh_live_counted);
+    CHECK(g_commit_hooks == !fast);
+
+    TEST("...a second PUTLLC without a reservation still fails");
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_PUTLLC_CMD);
+    CHECK_EQ_U32(g_a.atomic_stat, 1);
+
+    TEST("a changed commit is published");
+    g_commit_hooks = 0;
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_GETLLAR_CMD);
+    stage(&g_a, LSA_A, 0xA0, 128);
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_PUTLLC_CMD);
+    CHECK_EQ_U32(g_a.atomic_stat, 0);
+    CHECK(mem_is(LINE_H, 0xA0, 128) && g_commit_hooks == 1);
+
+    TEST("an unchanged commit fails once the line has moved on");
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_GETLLAR_CMD);
+    stage(&g_b, LSA_B, 0xB0, 128);
+    spu_put(&g_b, LSA_B, LINE_H, 128);
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_PUTLLC_CMD);
+    CHECK_EQ_U32(g_a.atomic_stat, 1);
+    CHECK(mem_is(LINE_H, 0xB0, 128));
+
+    TEST("an unchanged commit still takes a peer's reservation away");
+    spu_atomic(&g_b, LSA_B, LINE_H, MFC_GETLLAR_CMD);
+    g_a.event_status = 0;
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_GETLLAR_CMD);
+    spu_atomic(&g_b, LSA_B, LINE_H, MFC_GETLLAR_CMD);
+    spu_atomic(&g_b, LSA_B, LINE_H, MFC_PUTLLC_CMD);
+    CHECK_EQ_U32(g_b.atomic_stat, 0);
+    CHECK(g_a.resv_valid == 0 && (g_a.event_status & SPU_EVENT_LR));
+
+    spu_atomic(&g_a, LSA_A, LINE_H, MFC_PUTLLC_CMD);   /* ends a's count */
+    g_spu_line_commit_hook = 0;
+}
+
+/* ===========================================================================
  * main
  * ===========================================================================*/
 int main(void)
@@ -917,6 +974,7 @@ int main(void)
     test_producer_keeps_peer_event(1);
     test_live_holder_counts();
     test_live_count_race();
+    test_unchanged_commit();
 
     printf("\nSPU-to-SPU lock-line coherence tests: %d passed, %d failed\n",
            g_pass, g_fail);

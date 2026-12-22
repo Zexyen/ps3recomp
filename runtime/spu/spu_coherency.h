@@ -74,6 +74,7 @@ int spu_coh_is_reserved(uint32_t addr);
 int  spu_coh_live_enabled(void);
 void spu_coh_live_end(spu_context* ctx);
 int  spu_coh_live_end_fenced(spu_context* ctx);
+int  spu_coh_sole_holder(const spu_context* ctx, uint32_t ea);
 extern unsigned long g_spu_coh_live_skips;   /* notifies that skipped the walk */
 
 /* A store by the PPU landed on `ea`'s line. Raise SPU_EVENT_LR on every SPU

@@ -932,6 +932,18 @@ static __attribute__((noinline, cold)) void spu_wrch_hist(uint32_t channel, int 
     }
 }
 
+static inline int spu_noop_commit_enabled(void)
+{
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_SPU_NOOP_COMMIT");
+        v = e && e[0] == '1' && !e[1];
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
     /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
@@ -1024,6 +1036,23 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (__builtin_expect(b != 0, 0) && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
+        /* PS3RECOMP_SPU_NOOP_COMMIT=1 (default off): a commit of the bytes the
+         * line already holds changes no memory, so with no other holder to
+         * lose its reservation there is nothing to serialize, publish or wake
+         * for. A command interpreter that samples its producer's pointer with
+         * GETLLAR/PUTLLC (Armored Core V) does this tens of thousands of times
+         * a frame. It takes effect at the compare: a writer that lands later
+         * is simply ordered after it. */
+        if (spu_noop_commit_enabled() && !diag &&
+            spu_line_eq128(ls, ctx->resv_line) &&
+            spu_line_eq128(mem, ctx->resv_line) &&
+            __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) && ctx->resv_ea == ea &&
+            spu_coh_sole_holder(ctx, ea)) {
+            ctx->resv_valid = 0;
+            spu_coh_live_end(ctx);
+            ctx->atomic_stat = 0;
+            return 1;
+        }
         spu_lockline_lock_ea(ea);
         if (__builtin_expect(ctx->resv_valid && ctx->resv_ea == ea &&
                              spu_line_eq128(mem, ctx->resv_line), 1)) {

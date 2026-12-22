@@ -392,6 +392,14 @@ static inline int spu_coh_live_idle(uint32_t line)
     return 1;
 }
 
+/* Owner thread: is c counted on this line, and nobody else? Always 0 with the
+ * live counts off. A shared counter only makes it answer 0 more often. */
+int spu_coh_sole_holder(const spu_context* c, uint32_t ea)
+{
+    return c->coh_live_counted && c->coh_live_line == (ea & ~127u) &&
+           __atomic_load_n(spu_coh_live_slot(ea), __ATOMIC_RELAXED) == 1u;
+}
+
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
     /* Read before writing. The kernel reserves the same few lines over and
