@@ -2226,6 +2226,80 @@ static vk_rect vk_window_fit_for(u32 src_w, u32 src_h)
     return r;
 }
 
+/* The host's overlay picture (rsx_vulkan_backend_set_overlay). The host's
+ * thread writes `rgba`; whichever thread records the window blit uploads it. */
+#define VK_OVERLAY_BYTES ((size_t)RSX_VK_OVERLAY_W * RSX_VK_OVERLAY_H * 4u)
+static struct {
+    pthread_mutex_t mu;
+    int shown, dirty;
+    u8 rgba[VK_OVERLAY_BYTES];
+    vk_image im;
+    vk_buffer up;
+} s_ov = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+void rsx_vulkan_backend_set_overlay(const void* rgba)
+{
+    pthread_mutex_lock(&s_ov.mu);
+    s_ov.shown = rgba != NULL;
+    if (rgba) { memcpy(s_ov.rgba, rgba, VK_OVERLAY_BYTES); s_ov.dirty = 1; }
+    pthread_mutex_unlock(&s_ov.mu);
+}
+
+/* Draw the overlay, if one is up, over the frame just blitted into swapchain
+ * image `idx` (TRANSFER_DST_OPTIMAL, and left there). */
+static void vk_record_overlay(VkCommandBuffer cb, u32 idx)
+{
+    pthread_mutex_lock(&s_ov.mu);
+    if (!s_ov.shown) { pthread_mutex_unlock(&s_ov.mu); return; }
+    if (!s_ov.up.ptr) {
+        if (s_ov.im.img || s_ov.up.buf ||    /* failed before: do not retry every frame */
+            vk_create_image(&s_ov.im, VK_FORMAT_R8G8B8A8_UNORM, RSX_VK_OVERLAY_W, RSX_VK_OVERLAY_H,
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
+            vk_create_host_buffer(&s_ov.up, VK_OVERLAY_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+            pthread_mutex_unlock(&s_ov.mu);
+            return;
+        }
+        s_ov.dirty = 1;
+    }
+    if (s_ov.dirty) {
+        /* An earlier frame may still copy from the buffer. Changes come at
+         * typing speed, so waiting for the GPU here is cheap enough. */
+        vk_device_idle();
+        memcpy(s_ov.up.ptr, s_ov.rgba, VK_OVERLAY_BYTES);
+        s_ov.dirty = 0;
+        vk_barrier_image_on(cb, s_ov.im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+        VkBufferImageCopy region = {
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { RSX_VK_OVERLAY_W, RSX_VK_OVERLAY_H, 1 },
+        };
+        pvkCmdCopyBufferToImage(cb, s_ov.up.buf, s_ov.im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        vk_barrier_image_on(cb, s_ov.im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    pthread_mutex_unlock(&s_ov.mu);
+
+    /* Over the frame's own blit, so after it. */
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                           .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT };
+    pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 1, &mb, 0, NULL, 0, NULL);
+    const u32 dw = s_vk.sc_extent.width, dh = s_vk.sc_extent.height;
+    u32 w = (u32)((u64)dh * RSX_VK_OVERLAY_W / RSX_VK_OVERLAY_LINES);
+    if (w > dw) w = dw;
+    const u32 h = (u32)((u64)w * RSX_VK_OVERLAY_H / RSX_VK_OVERLAY_W);
+    const u32 x = (dw - w) / 2, y = (dh - h) / 2;
+    VkImageBlit blit = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .srcOffsets = { { 0, 0, 0 }, { RSX_VK_OVERLAY_W, RSX_VK_OVERLAY_H, 1 } },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstOffsets = { { (int32_t)x, (int32_t)y, 0 }, { (int32_t)(x + w), (int32_t)(y + h), 1 } },
+    };
+    pvkCmdBlitImage(cb, s_ov.im.img, VK_IMAGE_LAYOUT_GENERAL,
+                    s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1, &blit, VK_FILTER_LINEAR);
+}
+
 /* Record the blit of `src_img` (`src_w x src_h`, GENERAL) into swapchain image
  * `idx` (letterboxed to the source's aspect ratio), leaving it in PRESENT_SRC. */
 static void vk_record_window_blit_from(VkCommandBuffer cb, u32 idx,
@@ -2259,6 +2333,7 @@ static void vk_record_window_blit_from(VkCommandBuffer cb, u32 idx,
                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     1, &blit, (src_w == fit.w && src_h == fit.h) ? VK_FILTER_NEAREST
                                                                  : VK_FILTER_LINEAR);
+    vk_record_overlay(cb, idx);
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -6017,6 +6092,8 @@ void rsx_vulkan_backend_shutdown(void)
         vk_destroy_image(&s_vk.dummy);
         vk_destroy_image(&s_vk.depth);
         vk_destroy_image(&s_vk.color);
+        vk_destroy_image(&s_ov.im);
+        vk_destroy_buffer(&s_ov.up);
         vk_destroy_buffer(&s_vk.vertices);
         vk_destroy_buffer(&s_vk.readback);
         if (s_vk.fence) pvkDestroyFence(s_vk.device, s_vk.fence, NULL);

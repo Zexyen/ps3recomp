@@ -104,6 +104,15 @@ void rsx_vulkan_backend_present(void);
 void rsx_vulkan_backend_present_begin(void);
 void rsx_vulkan_backend_present_finish(void);
 
+/* Show a picture over every frame in the window (not in dumps or read-backs),
+ * centred, for host messages such as a text entry. `rgba` is an opaque
+ * RSX_VK_OVERLAY_W x _H R,G,B,A picture, copied before this returns; NULL hides
+ * it. It is sized as if the window were RSX_VK_OVERLAY_LINES tall. Any thread. */
+#define RSX_VK_OVERLAY_W     1200
+#define RSX_VK_OVERLAY_H     300
+#define RSX_VK_OVERLAY_LINES 1440
+void rsx_vulkan_backend_set_overlay(const void* rgba);
+
 /* Centre pixel of the last frame a present copied out, as 0xFFRRGGBB, or 0
  * before the first. Unlike _readback_center(), which on the draw engine path
  * reads the surface as it is now, this is what was shown. */
