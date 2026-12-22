@@ -179,6 +179,9 @@ void spu_restart_dispatch(spu_context* ctx)
  * handler that maps spu_group_id -> connected event queue and pushes an event.
  * NULL until installed (plain SPU jobs with no PPU listener stay a no-op). */
 int (*g_spu_user_event_hook)(spu_context*, uint32_t) = NULL;
+/* sys_spu_thread_receive_event (stop 0x110): waits for an event on the queue the
+ * thread bound and stages the reply. 0 = not an lv2 thread, nothing was done. */
+int (*g_spu_receive_event_hook)(spu_context*) = NULL;
 void (*g_spu_out_mbox_hook)(uint32_t group_id, uint32_t spu_id,
                             int is_intr, uint32_t value) = 0;
 
@@ -235,6 +238,15 @@ void spu_dbg_e60(spu_context* ctx)
  * service. Env YDKJ_STOP_NOHALT restores the old (looping) behavior for A/B. */
 void spu_stop(spu_context* ctx)
 {
+    /* The one stop lv2 answers and resumes from. Left unserviced, the program
+     * read an empty mailbox as its event and asked again forever: libsynth2's
+     * SPU never saw a "generate" command and the title's mixer thread hung. */
+    if (ctx->stop_code == 0x110u && g_spu_receive_event_hook) {
+        yz_lockstep_block_begin(ctx);          /* may wait: release the run token */
+        const int served = g_spu_receive_event_hook(ctx);
+        yz_lockstep_block_end(ctx);
+        if (served) { ctx->status = SPU_STATUS_RUNNING; return; }
+    }
     /* A lifted `stop` sets status and RETURNS to its caller -- for a SPURS
      * policy this is stop-and-signal: it returns up into the kernel/policy
      * service loop, which continues (i.e. the SPU "resumes" past the stop). That

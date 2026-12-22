@@ -7,6 +7,7 @@
  *   - A group's unused thread slots are invalid (index MAX_SPU_THREADS), not index 0, which is some other group's thread.
  *   - Error paths return the CELL_E* code. lv2_try_syscall stores the handler's return value in r3, so a handler that
  *     set r3 and then `return -1` handed the guest 0xFFFFFFFFFFFFFFFF.
+ *   - An SPU's sys_spu_thread_receive_event is answered from the queue sys_spu_thread_bind_queue gave it.
  *   - sys_spu_thread_get_spu_cfg stores the value through its pointer argument; sys_spu_thread_connect_event on an
  *     unknown thread is ESRCH; sys_spu_image_import answers CELL_EFAULT / CELL_ENOEXEC, not host errnos.
  *
@@ -28,6 +29,13 @@ void SetLastError(DWORD e) { (void)e; }
 #endif
 uint32_t spurs_port_queue(uint32_t port) { (void)port; return 0; }
 int64_t sys_event_flag_set(ppu_context* c) { (void)c; return 0; }
+/* Queue 7 holds one event; any other is a queue destroyed under the waiter. */
+int64_t sys_event_queue_receive(ppu_context* c)
+{
+    if ((uint32_t)c->gpr[3] != 7 || c->gpr[4] || c->gpr[5]) return (int64_t)(int32_t)CELL_ECANCELED;
+    c->gpr[4] = 0xAA; c->gpr[5] = 0x0FF40200; c->gpr[6] = 2; c->gpr[7] = 3;
+    return CELL_OK;
+}
 size_t spu_elf_image_size(const uint8_t* image, size_t max_avail) { (void)image; (void)max_avail; return 0; }
 
 static int fails;
@@ -106,6 +114,24 @@ int main(void)
     CHECK(rd32(0x400) == 0 && rd32(0x404) == 3, "get_spu_cfg stores 3 through the pointer (0x%08X 0x%08X)",
           rd32(0x400), rd32(0x404));
     CHECK(vm_base[0x408] == 0xEE, "and nothing past the u64");
+
+    /* bind_queue / receive_event (stop 0x110): the event's data words reach the SPU, not its source. */
+    CHECK(sc(sys_spu_thread_bind_queue_handler, 0xDEAD, 7, 0x01012000, 0) == (uint32_t)CELL_ESRCH,
+          "bind_queue on an unknown thread is ESRCH");
+    CHECK(sc(sys_spu_thread_bind_queue_handler, t->tid, 7, 0x01012000, 0) == 0, "bind_queue succeeds");
+    CHECK(sc(sys_spu_thread_bind_queue_handler, t->tid, 8, 0x01012000, 0) == (uint32_t)CELL_EBUSY,
+          "bind_queue on a taken queue number is EBUSY");
+    spu_context* spu = t->sctx;
+    spu->spu_id = t->tid; spu->spu_group_id = g->id;
+    spu_channel_write(&spu->ch_out_mbox, 0x01012000);
+    CHECK(spu_receive_event(spu) && spu->rcv_evt_n == 4 && spu->rcv_evt[0] == 0 && spu->rcv_evt[1] == 0x0FF40200 &&
+          spu->rcv_evt[2] == 2 && spu->rcv_evt[3] == 3 && !spu->ch_out_mbox.count, "receive_event replies OK + data1..3");
+    CHECK(sc(sys_spu_thread_unbind_queue_handler, t->tid, 0x01012000, 0, 0) == 0, "unbind_queue succeeds");
+    CHECK(sc(sys_spu_thread_unbind_queue_handler, t->tid, 0x01012000, 0, 0) == (uint32_t)CELL_ESRCH,
+          "unbind_queue of an unbound number is ESRCH");
+    spu_channel_write(&spu->ch_out_mbox, 0x01012000);
+    CHECK(spu_receive_event(spu) && spu->rcv_evt_n == 1 && spu->rcv_evt[0] == (uint32_t)CELL_EINVAL,
+          "receive_event on an unbound number replies EINVAL alone");
 
     /* group_destroy with the thread running: refused, nothing freed. */
     uint8_t* ls = t->local_store; struct spu_context* sctx = t->sctx;

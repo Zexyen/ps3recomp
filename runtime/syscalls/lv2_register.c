@@ -339,6 +339,9 @@ typedef struct {
      * waiting on the command queue never woke. */
     struct { uint32_t spup; uint32_t queue; } evt_bind[8];
     int                 evt_bind_n;
+    /* sys_spu_thread_bind_queue(id, eq, spuq): the other direction, queues this
+     * thread receives from. The SPU names one by its spuq number. queue 0 = free. */
+    struct { uint32_t spuq; uint32_t queue; } rcv_bind[32];
 } spu_thread_t;
 
 typedef struct {
@@ -1762,6 +1765,61 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
     return 1;
 }
 
+/* sys_spu_thread_bind_queue(thread_id, eq_id, spuq) */
+static int64_t sys_spu_thread_bind_queue_handler(ppu_context* ctx)
+{
+    const uint32_t eq = (uint32_t)ctx->gpr[4], spuq = (uint32_t)ctx->gpr[5];
+    spu_thread_t* t = spu_find_thread((uint32_t)ctx->gpr[3]);
+    if (!t || !eq) return (int64_t)(int32_t)CELL_ESRCH;
+    int slot = -1, taken = 0;
+    AcquireSRWLockExclusive(&s_spu_port_lock);
+    for (int i = 0; i < 32; i++) {
+        if (!t->rcv_bind[i].queue) { if (slot < 0) slot = i; }
+        else if (t->rcv_bind[i].queue == eq || t->rcv_bind[i].spuq == spuq) taken = 1;
+    }
+    if (!taken && slot >= 0) { t->rcv_bind[slot].spuq = spuq; t->rcv_bind[slot].queue = eq; }
+    ReleaseSRWLockExclusive(&s_spu_port_lock);
+    return taken ? (int64_t)(int32_t)CELL_EBUSY : slot < 0 ? (int64_t)(int32_t)CELL_EAGAIN : CELL_OK;
+}
+
+/* sys_spu_thread_unbind_queue(thread_id, spuq) */
+static int64_t sys_spu_thread_unbind_queue_handler(ppu_context* ctx)
+{
+    spu_thread_t* t = spu_find_thread((uint32_t)ctx->gpr[3]);
+    int64_t rc = (int64_t)(int32_t)CELL_ESRCH;
+    AcquireSRWLockExclusive(&s_spu_port_lock);
+    if (t) for (int i = 0; i < 32; i++)
+        if (t->rcv_bind[i].queue && t->rcv_bind[i].spuq == (uint32_t)ctx->gpr[4]) {
+            t->rcv_bind[i].queue = 0;
+            rc = CELL_OK;
+        }
+    ReleaseSRWLockExclusive(&s_spu_port_lock);
+    return rc;
+}
+
+/* sys_spu_thread_receive_event: the SPU wrote the spuq number to its outbound
+ * mailbox and stopped with 0x110. The reply is {CELL_OK, data1, data2, data3},
+ * or one error word. Runs on the SPU's own host thread, so it may block.
+ * shortcut: nothing but an event or the queue's destruction ends the wait, handle
+ * a terminated group here when sys_spu_thread_group_terminate stops lifted threads. */
+static int spu_receive_event(spu_context* spu)
+{
+    if (!spu->spu_group_id || !spu->ch_out_mbox.count) return 0;
+    const uint32_t spuq = spu_channel_read(&spu->ch_out_mbox);
+    ppu_context call = {0};                      /* gpr[3] = queue, no buffer, no timeout */
+    AcquireSRWLockShared(&s_spu_port_lock);
+    const spu_thread_t* t = spu_find_thread(spu->spu_id);
+    if (t) for (int i = 0; i < 32; i++)
+        if (t->rcv_bind[i].queue && t->rcv_bind[i].spuq == spuq) call.gpr[3] = t->rcv_bind[i].queue;
+    ReleaseSRWLockShared(&s_spu_port_lock);
+    const uint32_t rc = call.gpr[3] ? (uint32_t)sys_event_queue_receive(&call) : (uint32_t)CELL_EINVAL;
+    spu->rcv_evt[0] = rc;
+    for (int i = 1; i < 4; i++) spu->rcv_evt[i] = (uint32_t)call.gpr[4 + i];   /* r5..r7 */
+    spu->rcv_evt_i = 0;
+    spu->rcv_evt_n = rc == CELL_OK ? 4 : 1;
+    return 1;
+}
+
 static int64_t sys_spu_thread_group_disconnect_event_handler(ppu_context* ctx)
 {
     uint32_t group_id = (uint32_t)ctx->gpr[3];
@@ -2639,6 +2697,8 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
       g_spu_out_mbox_hook = ydkj_spu_out_mbox_deliver; }
     { extern int (*g_spu_user_event_hook)(spu_context*, uint32_t);
       g_spu_user_event_hook = spu_deliver_user_event; }
+    { extern int (*g_spu_receive_event_hook)(spu_context*);
+      g_spu_receive_event_hook = spu_receive_event; }
     lv2_syscall_register(tbl, SYS_SPU_THREAD_DISCONNECT_EVENT,sys_spu_thread_stub);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GROUP_CONNECT_EVENT, sys_spu_thread_group_connect_event_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GROUP_DISCONNECT_EVENT, sys_spu_thread_group_disconnect_event_handler);
@@ -2648,8 +2708,8 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_SPU_THREAD_SET_SPU_CFG,    sys_spu_thread_set_spu_cfg_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GET_SPU_CFG,    sys_spu_thread_get_spu_cfg_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_WRITE_SPU_MB,  sys_spu_thread_write_spu_mb_handler);
-    lv2_syscall_register(tbl, SYS_SPU_THREAD_BIND_QUEUE,      sys_spu_thread_stub);
-    lv2_syscall_register(tbl, SYS_SPU_THREAD_UNBIND_QUEUE,    sys_spu_thread_stub);
+    lv2_syscall_register(tbl, SYS_SPU_THREAD_BIND_QUEUE,      sys_spu_thread_bind_queue_handler);
+    lv2_syscall_register(tbl, SYS_SPU_THREAD_UNBIND_QUEUE,    sys_spu_thread_unbind_queue_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GROUP_CONNECT_EVENT_ALL_THREADS, sys_spu_thread_group_connect_event_all_threads_handler);
 }
 
