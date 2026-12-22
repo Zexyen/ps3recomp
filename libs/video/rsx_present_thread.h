@@ -108,6 +108,8 @@ static inline int  rsx_present_thread_submit(rsx_present_thread *pt, uint32_t su
 static inline void rsx_present_thread_destroy(rsx_present_thread *pt) { (void)pt; }
 static inline void rsx_present_thread_get_stats(rsx_present_thread *pt, rsx_present_thread_stats *out)
 { (void)pt; if (out) memset(out, 0, sizeof *out); }
+/* Named by a backend's show hook, which nothing calls without the thread. */
+static inline uint64_t rsx_present_thread_now(void) { return 0; }
 
 #else
 
