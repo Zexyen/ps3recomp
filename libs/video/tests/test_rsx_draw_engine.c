@@ -2416,6 +2416,35 @@ static void test_full_tables_evict_the_oldest(void)
     engine_down();
 }
 
+/* A small VRAM surface is stored to guest memory when its slot is taken, but
+ * not over bytes that changed since it was drawn: the title freed it and put
+ * something else there. */
+static void test_late_store_spares_reused_memory(void)
+{
+    printf("-- late store of a small VRAM surface\n");
+    for (int reused = 0; reused < 2; reused++) {
+        engine_up();
+        u8* p = vm_base + GUEST_LOCAL_EA + 0x40000u;
+        u8* header = p + 100u * 256u * 4u + 32u;    /* inside row 100 */
+        memset(p, 0x5A, 256u * 256u * 4u);
+        m(M_COLOR_A_PITCH, 256u * 4u);
+        m(M_CLEAR_BUFFERS, 0xF0u);
+        CHECK(p[0] == 0x5A, "drawing alone stores nothing");
+        if (reused) header[0] = 0xC4;
+        m(M_SURFACE_CLIP_H, 128u << 16);             /* the address comes back at another size */
+        m(M_SURFACE_CLIP_V, 128u << 16);
+        m(M_COLOR_A_PITCH, 128u * 4u);
+        m(M_CLEAR_BUFFERS, 0xF0u);
+        if (reused)
+            CHECK(p[0] == 0x5A && header[0] == 0xC4 && header[1] == 0x5A,
+                  "reused memory is left alone (%02X %02X %02X)", p[0], header[0], header[1]);
+        else
+            CHECK(p[0] == 0x44 && p[1] == 0x11 && header[0] == 0x44,
+                  "untouched memory gets the pixels (%02X %02X %02X)", p[0], p[1], header[0]);
+        engine_down();
+    }
+}
+
 static void test_color_read_as_float(void)
 {
     printf("-- colour target read as X32_FLOAT\n");
@@ -3352,6 +3381,7 @@ int main(int argc, char** argv)
     test_z16_read_as_depth16_on_gpu();
     test_full_tables_evict_the_oldest();
     test_color_read_as_float();
+    test_late_store_spares_reused_memory();
     test_engine_rewrite_reuploads();
     test_immediate_compositor();
     test_immediate_packed_zero_and_inline();

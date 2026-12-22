@@ -127,6 +127,7 @@ typedef struct {
     u64 feedback_pass;     /* g.pass_serial that copy may still be shared in, or 0 */
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
     int guest_dirty;        /* rendered since guest memory last got a copy   */
+    u64 guest_hash;         /* guest bytes under a small VRAM surface when it became dirty */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
 } eng_surface;
 
@@ -1030,6 +1031,13 @@ static int eng_should_scale(u32 location, u32 offset, u32 w, u32 h)
 }
 
 static int eng_surface_to_guest(u32 slot);
+static int eng_surface_store(u32 slot, int late);
+
+/* The VRAM surfaces that are stored when their slot is taken. */
+static int eng_surface_small_vram(const eng_surface* s)
+{
+    return s->location == 0u && s->w <= 256u && s->h <= 256u;
+}
 
 static u32 eng_surface_get_ex(u32 location, u32 offset, u32 want_w, u32 want_h,
                               rsx_be_format want_fmt, u32 pitch, u32 aa_grid,
@@ -1111,9 +1119,8 @@ static u32 eng_surface_get_ex(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
     s->feedback_pass = 0;
-    if (s->handle && s->guest_dirty &&
-        (s->location == 1u || (s->w <= 256u && s->h <= 256u)))
-        eng_surface_to_guest(slot);
+    if (s->handle && s->guest_dirty && (s->location == 1u || eng_surface_small_vram(s)))
+        eng_surface_store(slot, eng_surface_small_vram(s));
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset;
     s->w = want_w; s->h = want_h;
@@ -1292,7 +1299,30 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
     }
 }
 
-void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span, int* readable);
+
+/* The guest bytes a store of this surface would replace, row by row: what lies
+ * between the rows is not the surface's. */
+static u64 eng_surface_guest_hash(const eng_surface* s)
+{
+    u64 hash = 0;
+    int readable;
+    for (u32 r = 0; r < s->h; r++)
+        hash = (hash ^ eng_texture_content_hash(s->location, s->offset + r * s->pitch,
+                                                s->w * eng_transfer_bpp(s->fmt), &readable))
+             * 1099511628211ull;
+    return hash;
+}
+
+/* `late` is the surface being stored when that happens because its slot is
+ * taken, long after the title was told the drawing is done, else NULL. By then
+ * the title may have freed the memory and put something else there, so it is
+ * stored only over bytes nobody has touched. Armored Core: For Answer keeps the
+ * headers of its VRAM heap between textures, and a late store over them ended in
+ * a heap panic. Compared last, after the wait for the GPU, because the title
+ * runs on meanwhile. */
+static void eng_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h,
+                           const eng_surface* late)
 {
     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
     u32 xb = 0, y = 0;
@@ -1371,6 +1401,7 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
         fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u <- surface 0x%08X (%u bpp) at %u,%u:"
                         " %u non-zero pixels\n", location, offset, w, h, s->offset, bpp, x, y,
                 eng_nonzero_pixels(rows, n * h, bpp));
+    if (late && eng_surface_guest_hash(late) != late->guest_hash) return;
     const int rgba = rsx_texture_argb_is_rgba();
     for (u32 r = 0; r < h; r++) {
         u8* dst = (u8*)eng_guest_ptr(NULL, location, offset + r * pitch, bytes);
@@ -1388,6 +1419,11 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
         if (rsx_tiling_active()) rsx_tiled_write(&s_eng_mem, location, offset + r * pitch, src + skip, bytes);
         else                     memcpy(dst, src + skip, bytes);
     }
+}
+
+void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+{
+    eng_guest_read(location, offset, pitch, w, h, NULL);
 }
 
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
@@ -2092,19 +2128,21 @@ static int eng_format_reinterprets_rgba8(u32 base_fmt)
 
 /* Store a colour surface into guest memory in its native RSX layout (A8R8G8B8
  * or big-endian W16Z16Y16X16F) at its own pitch. Returns 0 when it cannot. */
-static int eng_surface_to_guest(u32 slot)
+static int eng_surface_store(u32 slot, int late)
 {
     eng_surface* s = &g.surfaces[slot];
     if (!s->guest_dirty) return 1;
     const u32 bpp = eng_transfer_bpp(s->fmt);
     if ((bpp != 4u && bpp != 8u) || s->pitch < s->w * bpp || !g.be->readback)
         return 0;
-    rsx_draw_engine_guest_read(s->location, s->offset, s->pitch,
-                               s->w * (bpp / 4u), s->h);
+    eng_guest_read(s->location, s->offset, s->pitch, s->w * (bpp / 4u), s->h,
+                   late ? s : NULL);
     s->guest_dirty = 0;
     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
     return 1;
 }
+
+static int eng_surface_to_guest(u32 slot) { return eng_surface_store(slot, 0); }
 
 static float* s_depth_rows;
 static u32 s_depth_cap;
@@ -2231,8 +2269,10 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
 {
     const u64 serial = ++g.write_serial;
     for (u32 i = 0; i < n_targets; i++) {
-        g.surfaces[targets[i]].color_serial = serial;
-        g.surfaces[targets[i]].guest_dirty = 1;
+        eng_surface* s = &g.surfaces[targets[i]];
+        s->color_serial = serial;
+        if (!s->guest_dirty && eng_surface_small_vram(s)) s->guest_hash = eng_surface_guest_hash(s);
+        s->guest_dirty = 1;
     }
 }
 
