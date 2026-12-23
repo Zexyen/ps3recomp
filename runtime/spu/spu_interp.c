@@ -8,15 +8,24 @@
 #include <time.h>
 #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW */
 #include "spu_interp.h"
-#include "spu_helpers.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
- * into each generated spu_recomp.h — declared here to stay header-independent. */
+ * into each generated spu_recomp.h — declared here to stay header-independent,
+ * and before spu_helpers.h, whose SPU_FAST_CHANNELS wrappers call them. */
 u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
+
+#include "spu_helpers.h"
 
 #include "spu_interp_tables.inc"   /* spu_op enum, spu_op_name[], spu_decode_tab[] */
 
@@ -28,9 +37,10 @@ int      g_spu_pending_evt_valid;
 
 /* ---- decode: 32-bit insn -> fields (one lookup in spu_decode_tab) ---- */
 typedef struct {
-    spu_op   op;
+    uint8_t  op;      /* spu_op */
     uint8_t  rt, ra, rb, rc, ch;
     int32_t  imm;     /* sign/zero-extended immediate or shift, per format */
+    uint32_t insn;
     uint32_t tgt;     /* absolute LS branch target (br-family) */
 } spu_ins;
 
@@ -45,7 +55,7 @@ static int32_t sx(uint32_t v, int bits) {
  * computed. */
 static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
     const spu_decode_ent e = spu_decode_tab[insn >> 21];
-    d->op = (spu_op)e.op;
+    d->op = e.op; d->insn = insn;
     d->rt = insn & 0x7F; d->ra = (insn >> 7) & 0x7F;
     d->rb = (insn >> 14) & 0x7F; d->rc = (insn >> 21) & 0x7F;
     d->ch = (insn >> 7) & 0x7F; d->imm = 0; d->tgt = 0;
@@ -85,13 +95,84 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
 #define I   (d.imm)
 #define PREF(r) ((r)._u32[0])
 
-static int spu_step(spu_context* ctx) {
-    uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
-    const uint8_t* p = ctx->ls;
-    uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
-                  | ((uint32_t)p[m+2] << 8) | p[m+3];
-    spu_ins d; spu_decode1(insn, pc, &d);
-    uint32_t next = (pc + 4) & 0x3FFFC;
+/* A straight run of instructions, decoded once: decoding costs more than most
+ * instructions do. Only the last one may leave the run or change the code. */
+enum { RUN_MAX = 16, RUNS = 1024 };
+typedef struct { uint32_t tag, n, raw[RUN_MAX]; spu_ins ins[RUN_MAX]; } spu_run;
+
+static int spu_ends_run(uint8_t op)
+{
+    switch (op) {
+    case SPU_br: case SPU_bra: case SPU_brsl: case SPU_brasl:
+    case SPU_brz: case SPU_brnz: case SPU_brhz: case SPU_brhnz:
+    case SPU_bi: case SPU_bisl: case SPU_bisled: case SPU_iret:
+    case SPU_biz: case SPU_binz: case SPU_bihz: case SPU_bihnz:
+    case SPU_stop: case SPU_stopd: case SPU_word:
+    case SPU_wrch: case SPU_rdch: case SPU_rchcnt: case SPU_sync:   /* new code may be in place after these */
+        return 1;
+    default: return 0;
+    }
+}
+
+/* The run at pc, decoded again if the words in local store are not the ones it was decoded from. */
+static inline const spu_run* spu_run_at(spu_run* runs, const uint8_t* ls, uint32_t pc)
+{
+    spu_run* r = &runs[(pc >> 2) & (RUNS - 1)];
+    uint32_t w, diff = r->tag ^ (pc + 1);   /* + 1: an empty entry matches no pc */
+    for (uint32_t i = 0; i < r->n; i++) { memcpy(&w, ls + ((pc + i * 4) & SPU_LS_MASK), 4); diff |= w ^ r->raw[i]; }
+    if (__builtin_expect(diff == 0, 1)) return r;
+    r->tag = pc + 1; r->n = 0;
+    do {
+        const uint32_t at = (pc + r->n * 4) & SPU_LS_MASK;
+        const uint8_t* p = ls + at;
+        memcpy(&r->raw[r->n], p, 4);
+        spu_decode1((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3], at, &r->ins[r->n]);
+    } while (!spu_ends_run(r->ins[r->n++].op) && r->n < RUN_MAX);
+    return r;
+}
+
+/* One cache a thread: a static thread-local of this size would come out of every thread's stack. */
+#ifdef _WIN32
+static DWORD     s_runs_key;
+static INIT_ONCE s_runs_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI runs_free(void* runs) { free(runs); }
+static BOOL CALLBACK runs_key_init(PINIT_ONCE o, void* p, void** c)
+{
+    (void)o; (void)p; (void)c;
+    return (s_runs_key = FlsAlloc(runs_free)) != FLS_OUT_OF_INDEXES;
+}
+static int runs_free_at_exit(void* runs)
+{
+    return InitOnceExecuteOnce(&s_runs_once, runs_key_init, NULL, NULL) && FlsSetValue(s_runs_key, runs);
+}
+#else
+static pthread_key_t  s_runs_key;
+static pthread_once_t s_runs_once = PTHREAD_ONCE_INIT;
+static void runs_key_init(void) { if (pthread_key_create(&s_runs_key, free)) abort(); }
+static int runs_free_at_exit(void* runs)
+{
+    pthread_once(&s_runs_once, runs_key_init);
+    return !pthread_setspecific(s_runs_key, runs);
+}
+#endif
+static spu_run* spu_runs(void)
+{
+    static _Thread_local spu_run* t_runs;
+    if (!t_runs) {
+        t_runs = calloc(RUNS, sizeof *t_runs);
+        if (!t_runs || !runs_free_at_exit(t_runs)) {
+            fprintf(stderr, "[spu_interp] no memory for decoded code\n"); abort();
+        }
+    }
+    return t_runs;
+}
+
+/* Executes n instructions of a run. */
+static inline __attribute__((always_inline)) int spu_step(spu_context* ctx, const spu_ins* in, uint32_t n) {
+    uint32_t pc = ctx->pc, next;
+again:;
+    const spu_ins d = *in;
+    next = (pc + 4) & 0x3FFFC;
 
     switch (d.op) {
     /* immediates / loads */
@@ -224,7 +305,7 @@ static int spu_step(spu_context* ctx) {
         const int lane = spu_cfl_unmodelled_lane(A, I, uns);
         if (lane >= 0) {
             fprintf(stderr, "[spu_interp] unmodelled cflts/cfltu lane (%s I8=%u lane=%d in=0x%08X) (0x%08X) at LS 0x%05X\n",
-                    uns ? "cfltu" : "cflts", (unsigned)I, lane, (unsigned)A._u32[lane], insn, pc);
+                    uns ? "cfltu" : "cflts", (unsigned)I, lane, (unsigned)A._u32[lane], d.insn, pc);
             ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1;
         }
         DST = uns ? spu_cfltu(A,I) : spu_cflts(A,I); break; }
@@ -298,8 +379,8 @@ static int spu_step(spu_context* ctx) {
      * bi* forms) carries the interrupt enable/disable bits (E = 0x40000 sets
      * int_enable, D = 0x80000 clears it), exactly as the lifter decodes them. */
     #define SPU_IED_BITS() do { \
-        if (insn & 0x40000u) ctx->int_enable = 1; \
-        else if (insn & 0x80000u) ctx->int_enable = 0; \
+        if (d.insn & 0x40000u) ctx->int_enable = 1; \
+        else if (d.insn & 0x80000u) ctx->int_enable = 0; \
     } while (0)
     case SPU_bi:   next = PREF(A) & 0x3FFFC; SPU_IED_BITS(); break;
     case SPU_bisl: { uint32_t tg = PREF(A) & 0x3FFFC;   /* read ra BEFORE the link write: rt may alias ra */
@@ -348,10 +429,11 @@ static int spu_step(spu_context* ctx) {
      * must not run on a result the console never produced. */
     default:
         fprintf(stderr, "[spu_interp] unimplemented op '%s' (0x%08X) at LS 0x%05X\n",
-                d.op < SPU_OP_COUNT ? spu_op_name[d.op] : "?", insn, pc);
+                d.op < SPU_OP_COUNT ? spu_op_name[d.op] : "?", d.insn, pc);
         ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1;
     }
     ctx->pc = next;
+    if (--n) { pc = next; in++; goto again; }
     return 0;
 }
 
@@ -480,6 +562,9 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
     uint32_t ring[64]; int rc=0, rn=0;
     uint32_t last_residency = ~0u;
     int has_reloc_code = 0;
+    const int debug = _tr > 0 || _g1 > 0 || interp_stats_on();
+    spu_run* const runs = spu_runs();
+    uint32_t fallthrough = ~0u;   /* where the last instruction ends */
     for (;;) {
         /* Match the lifted path: only synthetic HLE tasks may bypass the
          * resident policy. Real tasksets also store 0xA70 in their API table.
@@ -505,6 +590,9 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             if (stop_lsa && ctx->pc == stop_lsa) {
                 g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc;
             }
+            /* Lifted functions are entered by branches, so look one up only after
+             * one: a lookup per instruction cost more than running it. */
+            if (ctx->pc == fallthrough) goto step;
             if (__builtin_expect(ctx->dcache_residency != last_residency, 0)) {
                 last_residency = ctx->dcache_residency;
                 has_reloc_code = 0;
@@ -520,6 +608,14 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
                 g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc;
             }
         }
+    step:
+        (void)0;
+        const spu_run* run = spu_run_at(runs, ctx->ls, ctx->pc);
+        /* One at a time for the diagnostics, and never past an address the loop looks for. */
+        uint32_t n = debug ? 1 : run->n;
+        if (((stop_lsa - ctx->pc) >> 2) - 1 < n) n = (stop_lsa - ctx->pc) >> 2;
+        if (((0xA70u - ctx->pc) >> 2) - 1 < n) n = (0xA70u - ctx->pc) >> 2;
+        fallthrough = (ctx->pc + n * 4) & 0x3FFFC;
         g_spu_interp_last_pc = ctx->pc;
         if (_g1>0) {
             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
@@ -536,7 +632,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             }
         }
         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
-        steps++;
+        steps += n;
         if (interp_stats_on()) interp_stats_step(ctx);
         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
@@ -553,7 +649,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             #undef LB
             fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
         }
-        if (spu_step(ctx)) {
+        if (spu_step(ctx, run->ins, n)) {
             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
              * the SPU queue number to its out-mailbox, stops, and lv2 replies
              * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is

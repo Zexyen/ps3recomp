@@ -80,6 +80,24 @@ int main(void) {
     spu_interp_run_until(&dc, 0, 4);
     assert(dc.pc == 4 && dc.gpr[2]._u32[0] == 5 && dc.gpr[3]._u32[0] == 0);
 
+    /* --- code replaced in place is decoded again: the same address, il $2,9. */
+    dc.ls[2] = 0x04; dc.ls[3] = 0x82;
+    spu_interp_run_until(&dc, 0, 4);
+    assert(dc.gpr[2]._u32[0] == 9);
+    /* A program that writes over the next instruction and syncs runs the new one:
+     * stqa $5,0x10 ; sync ; (0x10) il $2,5 -> il $2,9 ; stop */
+    static const unsigned char SMC[] = {
+        0x20,0x80,0x02,0x05, 0x00,0x40,0x00,0x00, 0x40,0x20,0x00,0x7f, 0x40,0x20,0x00,0x7f,
+        0x40,0x80,0x02,0x82, 0x00,0x00,0x00,0x00,
+    };
+    static spu_context sc;
+    memset(&sc, 0, sizeof sc);
+    spu_context_init(&sc, 0);
+    memcpy(sc.ls, SMC, sizeof SMC);
+    sc.gpr[5]._u32[0] = 0x40800482;
+    spu_interp_run(&sc, 0);
+    assert(sc.gpr[2]._u32[0] == 9 && sc.status == SPU_STATUS_STOPPED_BY_STOP);
+
     printf("spu_interp_selftest: PASS\n");
     return 0;
 }
