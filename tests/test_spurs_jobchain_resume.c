@@ -17,7 +17,9 @@
 #define spu_workload_dispatch_job fixture_dispatch_job
 #include "../libs/spurs/cellSpurs.c"
 #undef spu_workload_dispatch_job
+#include "../runtime/spu/spu_coherency.h"
 #include <assert.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 uint8_t* vm_base;
@@ -29,6 +31,11 @@ void ppu_resv_break_store(uint64_t ea) { (void)ea; }
 void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
 void sys_event_queue_cancel_by_id(u32 id) { (void)id; }
 void sys_event_queue_uncancel_by_id(u32 id) { (void)id; }
+/* What running a real job links in and never calls here. */
+void (*g_rsx_main_release_hook)(uint32_t line);
+unsigned long long ps3_ms_now(void) { return 0; }
+void spu_thread_publish_ctx(uint32_t tid, void* c) { (void)tid; (void)c; }
+void ydkj_wake_all_event_flags(void) {}
 
 enum { SPURS = 0x0800, PORT = 0x0900, CHAIN = 0x1000, ROOT = 0x2000,
        LISTS = 0x3000, JOBS = 0x10000, BIN = 0x20000, QUEUE = 3 };
@@ -39,11 +46,31 @@ enum { SPURS = 0x0800, PORT = 0x0900, CHAIN = 0x1000, ROOT = 0x2000,
 
 /* How many times each job descriptor was dispatched. */
 static atomic_uint runs[32];
+
+/* Job 14 really runs, and reserves a line. Its context is the walker thread's
+ * own storage, so once that thread has ended no store may reach it: checked in
+ * a key destructor, the last point where the storage is still there. */
+enum { JOB_RESERVES = 14, LINE = 0x30000 };
+static spu_context* job_ctx;
+static atomic_int   ctx_after_end;             /* 1 untouched, 2 still walked */
+static void reserve_entry(spu_context* ctx) { job_ctx = ctx; spu_coh_reserve(ctx, LINE); }
+static void after_thread_end(void* ctx_)
+{
+    spu_context* ctx = ctx_;
+    ctx->resv_ea = LINE; ctx->resv_valid = 1;
+    spu_lockline_lock(); spu_coh_notify_write(LINE); spu_lockline_unlock();
+    atomic_store(&ctx_after_end, ctx->resv_valid ? 1 : 2);
+}
 int fixture_dispatch_job(const uint8_t* image, uint32_t size, uint32_t job_ea, uint32_t desc)
 {
     (void)image; (void)size; (void)desc;
     assert(job_ea >= JOBS && (job_ea - JOBS) / 0x80u < 32);
     atomic_fetch_add(&runs[(job_ea - JOBS) / 0x80u], 1);
+    if ((job_ea - JOBS) / 0x80u == JOB_RESERVES) {
+        pthread_key_t key;
+        assert(spu_run_spurs_job(reserve_entry, 0, job_ea, desc) == 0);
+        assert(!pthread_key_create(&key, after_thread_end) && !pthread_setspecific(key, job_ctx));
+    }
     return 1;
 }
 
@@ -201,9 +228,34 @@ int main(void)
     quiet();
     expect(8, 3, "Run after Join"); expect(9, 1, "Run after Join");
 
+    /* A JOBLIST command runs an array of descriptors, then the chain goes on. */
+    job(10); job(11); job(12); job(13);
+    enum { JOBLIST = 0x2800 };
+    vm_write32(JOBLIST, 3); vm_write32(JOBLIST + 4, 0x80); vm_write64(JOBLIST + 8, JOBEA(10));
+    LIST_OF(9, 13, 13);
+    vm_write64(LIST(9), JOBLIST | 6u);
+    assert(cellSpursCreateJobChain(SPURS, CHAIN, LIST(9), 256, 16, 0, 1, 0) == CELL_OK);
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    quiet();
+    for (int k = 10; k <= 13; k++) expect(k, 1, "job list");
+
+    /* The walker thread takes its job context out of the reservation table. */
+    static spu_context other;                  /* keeps the line reserved, so stores walk the table */
+    spu_context_init(&other, 0);
+    spu_coh_reserve(&other, LINE);
+    LIST_OF(10, JOB_RESERVES);
+    assert(cellSpursCreateJobChain(SPURS, CHAIN, LIST(10), 256, 16, 0, 1, 0) == CELL_OK);
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    for (int i = 0; i < 5000 && !atomic_load(&ctx_after_end); i++) Sleep(1);
+    if (atomic_load(&ctx_after_end) != 1) {
+        fprintf(stderr, "FAIL: a store still reaches the job context of a walker thread that ended\n");
+        failed = 1;
+    }
+
     if (failed) return 1;
     free(vm_base);
     puts("PASS: job chain resumes at the END it stopped on; no Run lost while a walk finishes; "
-         "re-create, re-run of a fixed list and Join start at the entry");
+         "re-create, re-run of a fixed list and Join start at the entry; job lists run; "
+         "a walker thread that ends leaves no context behind");
     return 0;
 }

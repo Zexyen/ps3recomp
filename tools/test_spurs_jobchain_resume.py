@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory(prefix='spurs-jobchain-') as tmp:
                     '-I' + str(root / 'include'), '-I' + str(root / 'runtime/spu'),
                     '-I' + str(root / 'runtime/platform'),
                     str(root / 'tests/test_spurs_jobchain_resume.c'),
+                    str(root / 'libs/spurs/spurs_pm.c'),
                     *[str(root / 'runtime/spu' / f'{u}.c') for u in units],
                     str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm', '-o', str(out)],
                    check=True)
