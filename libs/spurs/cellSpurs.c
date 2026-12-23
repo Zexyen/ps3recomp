@@ -3190,6 +3190,14 @@ static u64 spurs_event_data3_probe(void)
 
 static void jc_signal_done(u32 jc_ea, int job_index)
 {
+    /* PS3RECOMP_SPURS_JOB_EVENTS=0: send nothing. The job manager itself never
+     * sends an event, a job does, to one port; this stands in for that on every
+     * attached queue. A title whose jobs report another way (Armored Core V:
+     * an event flag) would find these in queues meant for something else. */
+    { static int off = -1;
+      if (off < 0) { const char* e = getenv("PS3RECOMP_SPURS_JOB_EVENTS");
+                     off = e && *e == '0'; }
+      if (off) { g_spurs_job_mbox_valid = 0; return; } }
     /* Carry the job's mailbox answer in the completion event. On hardware the
      * SPU's outbound/interrupt mailbox is what the SPURS event delivers; a
      * synthetic payload means the caller reads back zero for whatever it
@@ -3298,6 +3306,24 @@ static void jc_execute(int slot)
             jc_signal_done(jc_ea, idx);
             pc += 8; idle_pc = pc; continue;
         }
+        if (op == 6) {                                /* JOBLIST */
+            /* CellSpursJobList: u32 numJobs, u32 sizeOfJob, u64 eaJobList --
+             * an array of descriptors in place of one JOB command each.
+             * shortcut: run in order on this thread, spread over SPUs if a
+             * title's lists ever show up in a profile. */
+            { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+            const u32 list = (u32)(cmd & ~7ull);
+            const u32 n = vm_read32(list), size = vm_read32(list + 4);
+            const u32 first = (u32)vm_read64(list + 8);
+            for (u32 i = 0; i < n; i++) {
+                int idx = jobs++;
+                jc_run_one_job(first + i * size, idx, size);
+                jc_signal_done(jc_ea, idx);
+            }
+            if (n) idle = 0;
+            pc += 8; if (n) idle_pc = pc;
+            continue;
+        }
         if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
         if (op == 3) { pc = (u32)(cmd & ~7ull); continue; }   /* NEXT     */
         if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
@@ -3332,7 +3358,7 @@ static void jc_execute(int slot)
             pc += 8; continue;
         }
         /* NOP(0) / SYNC+LWSYNC(2, one virtual SPU: nothing to wait for) /
-         * FLUSH(5) / JOBLIST(6, nested arrays TODO) / SET_LABEL */
+         * FLUSH(5) / SET_LABEL */
         pc += 8;
     }
     jc_stop(slot, idle_pc, ret_pc, 0, 0);
@@ -3391,6 +3417,7 @@ static DWORD WINAPI jc_thread(LPVOID p)
     /* Tell the application the chain is done. Without this the walk finishes
      * in silence and a thread waiting on the attached queue never runs again. */
     jc_signal_done(s_jobchains[slot].jc_ea, -1);
+    spurs_job_thread_end();
     return 0;
 }
 

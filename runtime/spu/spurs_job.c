@@ -181,6 +181,14 @@ static int spurs_prof_on(void)
     return s_on;
 }
 
+static SPURS_JOB_TLS spu_context s_job_ctx;
+
+void spurs_job_thread_end(void)
+{
+    spu_mfc_release(&s_job_ctx);
+    spu_coh_unregister(&s_job_ctx);
+}
+
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size)
 {
@@ -212,7 +220,6 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * stack between jobs). Preserve dcache_id, dcache_residency, and coh_listed
      * so each worker's persistent context keeps its 512-entry dispatch cache
      * warm and stays in spu_coherency's holder table for lock-free GETLLAR. */
-    static SPURS_JOB_TLS spu_context s_job_ctx;
     spu_context* ctxp = &s_job_ctx;
     const uint32_t saved_dcache_id  = ctxp->dcache_id;
     const uint32_t saved_dcache_res = ctxp->dcache_residency;
@@ -343,7 +350,13 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * job's own instruction words and it indexed per-SPU tables with an opcode
      * and halted. The lifted code never reads those bytes as data, so overlay
      * the kernel's view: SPU 0, our DMA tag, tracing off. */
-    if (jm_iface) {
+    /* A job linked without the crt can use the kernel's view too: libspurs'
+     * SPU-side event flag loads the same quadword at 0x1C0. */
+    int kernel_view = jm_iface != 0;
+    if (memcmp(ls + 0x30, "JOBCRT", 6) != 0)
+        for (uint32_t o = 0; !kernel_view && o + 4 <= size_bin; o += 4)
+            kernel_view = (g32(ea_bin + o) & ~0x7Fu) == 0x30803800u;   /* lqa rt, 0x1C0 */
+    if (kernel_view) {
         memset(ls + 0x170, 0, 0x10);
         memset(ls + 0x1C0, 0, 0x10);
         ls32(ls, 0x1C8, g_spurs_job_spu_num);

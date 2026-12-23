@@ -4,6 +4,8 @@
  * rsx_process_method acts on beyond its state reach it (cellGcmSys.c,
  * gcm_legacy_method_has_effect). Subchannel 1 (not 2D by default) reaches
  * rsx_state the same way and is filtered the same way.
+ * Argument "subch": the draw engine gets the 3D object's words only, not those
+ * of the 2D objects on subchannels 2..6.
  *
  * cc -std=gnu17 -I include -I libs/video
  *   libs/video/tests/test_gcm_legacy_state_filter.c
@@ -48,8 +50,11 @@ rsx_backend* rsx_get_backend(void) { return vtable; }
 /* The walker hands vertex-program runs here (#554). */
 int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
 { (void)state; (void)method; (void)src; (void)count; return 0; }
-void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+static u32 engine_seen[64], engine_n;
+void rsx_draw_engine_method(u32 method, u32 arg)
+{ (void)arg; if (engine_n < 64) engine_seen[engine_n++] = method; }
 void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+void rsx_draw_engine_sync_main_surfaces(void) {}
 void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
 int  rsx_live_draw_enabled(void) { return 0; }
@@ -121,6 +126,34 @@ static int seen_exactly(const u32* want, u32 n)
     return 1;
 }
 
+/* {header without the count, data} pairs, and which of them are the 3D object's. */
+static void check_engine_subchannels(u32 ctrl)
+{
+    static const struct { u32 method, data, fed; } w[] = {
+        { 0x0314u, 0x03020302u, 1 },              /* blend source factor */
+        { 0x2000u | 0x0318u, 0x03030303u, 1 },    /* the same object on subchannel 1 */
+        { 0x6000u | 0x0304u, 0x10001000u, 0 },    /* NV3062 pitch */
+        { 0xA000u | 0x0304u, 0x00000001u, 0 },    /* NV308A point */
+        { 0xC000u | 0x0314u, 0x02D00400u, 0 },    /* NV3089 out size */
+        { 0xE000u | 0x0944u, 0u, 1 },             /* a driver method */
+        { 0x8000u, 0x31337000u, 1 },              /* the 3D object bound to subchannel 4 */
+        { 0x8000u | 0x0314u, 0x03020302u, 1 },
+        { 0x8000u, 0x31337A73u, 0 },              /* and the swizzled surface again */
+        { 0x8000u | 0x0304u, 0u, 0 },
+    };
+    u32 want[16], n = 0;
+    for (u32 i = 0; i < sizeof w / sizeof w[0]; i++) {
+        gw32(IO_ADDR + i * 8, (1u << 18) | w[i].method);
+        gw32(IO_ADDR + i * 8 + 4, w[i].data);
+        if (w[i].fed) want[n++] = w[i].method;
+    }
+    vm_write32(ctrl + 0, (u32)sizeof w / (u32)sizeof w[0] * 8u);
+    engine_on = 1;
+    cellGcm_rsx_process_fifo();
+    check(engine_n == n && !memcmp(engine_seen, want, n * sizeof want[0]),
+          "the draw engine gets the 3D object's words, not the 2D objects'");
+}
+
 int main(int argc, char** argv)
 {
     /* "trace": run under RSX_TRACE, which must keep the full stream. */
@@ -134,6 +167,11 @@ int main(int argc, char** argv)
     u32 ctx_out = host_alloc(4, 4);
     (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
     const uint32_t ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
+
+    if (argc > 1 && strcmp(argv[1], "subch") == 0) {
+        check_engine_subchannels(ctrl);
+        return fails ? 1 : 0;
+    }
 
     engine_on = 0; vtable = NULL; walk(ctrl);
     check(seen_exactly(bare, N_METHODS), "without the draw engine every method reaches rsx_state");

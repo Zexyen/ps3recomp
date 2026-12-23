@@ -1293,6 +1293,7 @@ static u32 gcm_fifo_backlog(u32 put, u32 get)
 }
 static u32 s_last_ring_off = 0;   /* last offset the walker actually consumed */
 static u32 s_fifo_calloff = 0;
+static u32 s_subch_object[8];   /* the object SET_OBJECT last bound to each subchannel */
 
 /* ---------------------------------------------------------------------------
  * 2D transfer engines (FIFO subchannels != 0).
@@ -3266,8 +3267,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 /* And into the platform-neutral register-file draw engine,
                  * which is the macOS/Vulkan path under PS3RECOMP_RSX_ENGINE=dispatch.
                  * It wants the raw method with its subchannel bits for the
-                 * same reason the live engine does, and masks them itself. */
-                if (draw_eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea));
+                 * same reason the live engine does, and masks them itself, so a
+                 * 2D object's words must not reach it: a scaled blit's OUT_SIZE
+                 * (0x0314) became the blend factor and an inline transfer's
+                 * POINT (0x0304) the alpha test enable. Subchannels 2..6 are the
+                 * 2D objects' unless the title bound the 3D object (0x31337000)
+                 * there; 7 also carries the driver methods (0xE9xx, 0xEBxx). */
+                if (m == 0) s_subch_object[subch] = vm_read32(dea);
+                if (draw_eng && (subch == 0 || (subch == 1 && !s1_2d) || subch == 7 ||
+                                 s_subch_object[subch] == 0x31337000u))
+                    rsx_draw_engine_method((subch << 13) | m, vm_read32(dea));
 
                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
                  * for any run, live engine or not, so the method stream and the
