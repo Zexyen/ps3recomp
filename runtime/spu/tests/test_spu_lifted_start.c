@@ -1336,6 +1336,8 @@ const char* np_psnr_identity(void)            { return NULL; }
 /* cellSpurs.c: sys_spu_thread_write_snr on a SPURS pseudo SPU thread id. */
 int cellSpurs_post_snr(uint32_t tid, uint32_t num, uint32_t val) { (void)tid; (void)num; (void)val; return -1; }
 
+int64_t sys_event_queue_receive(ppu_context* ctx) { (void)ctx; return CELL_EINVAL; }
+
 int sys_event_queue_push_by_id(uint32_t q, uint64_t d0, uint64_t d1,
                                uint64_t d2, uint64_t d3)
 {

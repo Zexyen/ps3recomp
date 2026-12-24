@@ -63,7 +63,8 @@ static void* wake_producer(void* arg)
 }
 
 /* A reader tests its predicate and sleeps under ch_wait_lock. Holding that
- * lock stands in for a reader that has just found the mailbox empty: the
+ * lock with ch_waiters set (spu_ch_wake skips the lock when nobody waits)
+ * stands in for a reader that has just found the mailbox empty: the
  * producer's wake has to come after the reader is asleep (and so can see it),
  * which means it cannot complete while the lock is held. */
 static void test_wake_is_ordered_after_the_waiter(void)
@@ -71,9 +72,11 @@ static void test_wake_is_ordered_after_the_waiter(void)
     pthread_t t;
     g_prod_done = 0;
     AcquireSRWLockExclusive((SRWLOCK*)&g_spu.ch_wait_lock);
+    __atomic_store_n(&g_spu.ch_waiters, 1, __ATOMIC_SEQ_CST);
     pthread_create(&t, NULL, wake_producer, NULL);
     Sleep(100);
     CHECK(!__atomic_load_n(&g_prod_done, __ATOMIC_SEQ_CST));
+    __atomic_store_n(&g_spu.ch_waiters, 0, __ATOMIC_SEQ_CST);
     ReleaseSRWLockExclusive((SRWLOCK*)&g_spu.ch_wait_lock);
     pthread_join(t, NULL);
     CHECK(__atomic_load_n(&g_prod_done, __ATOMIC_SEQ_CST));

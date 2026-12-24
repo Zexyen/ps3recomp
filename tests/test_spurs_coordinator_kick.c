@@ -48,6 +48,7 @@ int main(void)
     InitializeConditionVariable(&si->wake);
     __atomic_store_n(&si->ea, SPURS_EA, __ATOMIC_RELEASE);
     si->kernel_live = 1;
+    si->has_pm_workloads = 1;
 
     /* An event flag allocated after the scheduler started must not take the
      * line-commit hook back from the coordinator wake. */
@@ -76,6 +77,12 @@ int main(void)
     g_spu_line_commit_hook(SPURS_EA);
     assert(take_kick() == 0);
     si->kernel_live = 1;
+
+    /* So is one with no workload for the coordinator to dispatch. */
+    si->has_pm_workloads = 0;
+    g_spu_line_commit_hook(SPURS_EA);
+    assert(take_kick() == 0);
+    si->has_pm_workloads = 1;
 
     /* The commit wakes a thread sleeping on the coordinator's condition with no
      * timeout. Taking the lock after `waiting` is set proves the waiter is

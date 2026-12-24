@@ -14,6 +14,7 @@
 
 /* Symbols sys_event.c references that this test never reaches. */
 uint8_t* vm_base;
+ppu_thread_info g_ppu_threads[PPU_THREAD_MAX];
 uint32_t g_spu_pending_evt[3];
 int g_spu_pending_evt_valid;
 void ppu_dump_guest_stack(ppu_context* c, const char* w) { (void)c; (void)w; }
