@@ -8,6 +8,9 @@
 #if defined(__SSE4_1__) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#include <cpuid.h>
+#endif
 
 static inline float rsx_compact_be_f32(const u8* p)
 {
@@ -33,10 +36,12 @@ static void rsx_compact_init_f16_lut(void)
         const u32 exp = (h >> 10) & 0x1Fu;
         const u32 man = h & 0x3FFu;
         u32 out;
-        if (exp == 0)
-            out = sign;
-        else if (exp == 31)
-            out = sign | 0x7F800000u | (man << 13);
+        if (exp == 0) {   /* zero or denormal, exact as a float */
+            const float v = (float)man * (1.0f / 16777216.0f);
+            memcpy(&out, &v, sizeof(out));
+            out |= sign;
+        } else if (exp == 31)   /* a NaN comes out quiet, as from vcvtph2ps */
+            out = sign | 0x7F800000u | (man << 13) | (man ? 0x00400000u : 0u);
         else
             out = sign | ((exp + 112u) << 23) | (man << 13);
         memcpy(&s_rsx_f16_lut[h], &out, sizeof(float));
@@ -52,25 +57,41 @@ static inline float rsx_compact_be_f16(const u8* p)
 }
 
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+/* CPUID by hand: __builtin_cpu_supports needs compiler-rt's __cpu_model, which
+ * a clang-cl link does not bring in. AVX features also need the OS to save the
+ * YMM registers (OSXSAVE, then XCR0 bits 1 and 2). */
+#define RSX_CPU_FMA  1
+#define RSX_CPU_F16C 2
+#define RSX_CPU_AVX2 4
+static int rsx_cpu_features(void)
+{
+    unsigned a, b, c, d, xcr0, hi;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 27))) return 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(hi) : "c"(0));
+    if ((xcr0 & 6u) != 6u) return 0;
+    int f = ((c >> 12) & 1u ? RSX_CPU_FMA : 0) | ((c >> 29) & 1u ? RSX_CPU_F16C : 0);
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && ((b >> 5) & 1u)) f |= RSX_CPU_AVX2;
+    return f;
+}
 static int rsx_has_f16c(void)
 {
     static int s_f16c = -1;
     if (__builtin_expect(s_f16c < 0, 0))
-        s_f16c = __builtin_cpu_supports("f16c") ? 1 : 0;
+        s_f16c = (rsx_cpu_features() & RSX_CPU_F16C) != 0;
     return s_f16c;
 }
 static int rsx_has_avx2(void)
 {
     static int s_avx2 = -1;
     if (__builtin_expect(s_avx2 < 0, 0))
-        s_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+        s_avx2 = (rsx_cpu_features() & RSX_CPU_AVX2) != 0;
     return s_avx2;
 }
 static int rsx_has_avx2_fma(void)
 {
     static int s_af = -1;
     if (__builtin_expect(s_af < 0, 0))
-        s_af = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+        s_af = (rsx_cpu_features() & (RSX_CPU_AVX2 | RSX_CPU_FMA)) == (RSX_CPU_AVX2 | RSX_CPU_FMA);
     return s_af;
 }
 /* 256-bit AVX2+FMA UNORM8x4: computes b * inv255 + b * rem255 (hi/lo split of
@@ -170,7 +191,7 @@ static void rsx_fetch_snorm16_avx2_fma(
         }
     } else {
         const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
-        const __m128 zw_const = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        const __m128 zw_const = _mm_setr_ps(0.0f, 1.0f, 0.0f, 1.0f); /* (z, w) in either half */
         u32 i = 0;
         for (; i + 4u <= count; i += 4u, dst += str * 4u) {
             const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
@@ -286,7 +307,7 @@ static void rsx_fetch_half_f16c(
     const u64 fstr = fstride;
     const size_t str = stride;
     if (n == 2u) {
-        const __m128 zw_const = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        const __m128 zw_const = _mm_setr_ps(0.0f, 1.0f, 0.0f, 1.0f); /* (z, w) in either half */
         u32 i = 0;
         for (; i + 4u <= count; i += 4u, dst += str * 4u) {
             const u32 el0 = (refs[i + 0u].vertex_id + refs[i + 0u].base_index) & 0x000FFFFFu;
