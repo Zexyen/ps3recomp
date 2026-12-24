@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 #include "../spu_ls_watch_fixture.h"
-#include "sys_ppu_thread.h"
+#include "../../runtime/syscalls/sys_ppu_thread.h"
 
 extern uint8_t* vm_base;
 
