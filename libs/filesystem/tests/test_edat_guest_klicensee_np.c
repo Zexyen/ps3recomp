@@ -14,5 +14,8 @@ void spu_coh_notify_write(uint32_t a) { (void)a; }
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 int np_psnr_enabled(void) { return 0; }
+/* The one guest path the test uses maps to its fixture. */
+const char* test_edat_host;
+int cellfs_translate_path(const char* p, char* b, size_t n) { (void)p; snprintf(b, n, "%s", test_edat_host); return 0; }
 const char* np_psnr_online_id(void) { return "PS3Player"; }
 s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8]) { (void)opd; (void)args; return 0; }

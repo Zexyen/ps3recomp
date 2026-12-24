@@ -20,6 +20,7 @@ extern "C" {
  * sceNpManagerGetStatus to mean "NP not up yet -> treat as offline")
  * -----------------------------------------------------------------------*/
 #define SCE_NP_ERROR_NOT_INITIALIZED            0x8002aa01
+#define SCE_NP_DRM_ERROR_LICENSE_NOT_FOUND      0x80029521
 #define SCE_NP_ERROR_ALREADY_INITIALIZED        0x8002aa02
 #define SCE_NP_ERROR_INVALID_ARGUMENT           0x8002aa03
 #define SCE_NP_ERROR_OUT_OF_MEMORY              0x8002aa04
@@ -149,7 +150,8 @@ s32 sceNpManagerGetNetworkTime(u32 pTick);
 
 /* NPDRM availability checks. The guest passes its klicensee (16 bytes) and the
  * path of an EDAT/SELF; the klicensee is handed to the EDAT reader, which then
- * decrypts that title's files on open. Always CELL_OK (licence present). */
+ * decrypts that title's files on open. SCE_NP_DRM_ERROR_LICENSE_NOT_FOUND for an
+ * EDAT that cannot be decrypted (a paid licence without its RIF key), else CELL_OK. */
 s32 sceNpDrmIsAvailable(const u8* k_licensee, const char* drm_path);
 s32 sceNpDrmIsAvailable2(const u8* k_licensee, const char* drm_path);
 

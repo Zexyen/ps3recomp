@@ -1066,13 +1066,18 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
 
     char selectedDir[64];
     cbResult.result = dispatch_func_select((uint32_t)(uintptr_t)funcList, dirList,
-                                          listGet.dirListNum, (uint32_t)(uintptr_t)setBuf, 1,
+                                          dirCount, (uint32_t)(uintptr_t)setBuf, 1,
                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
     (void)listSet;
 
     if (cbResult.result < 0) {
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
+    }
+    /* OK_LAST: the title only wanted the listing (as in savedata_fixed). */
+    if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) {
+        free(dirList);
+        return CELL_OK;
     }
     if (!selectedDir[0] && dirCount > 0)
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
@@ -1126,13 +1131,18 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
 
     char selectedDir[64];
     cbResult.result = dispatch_func_select((uint32_t)(uintptr_t)funcList, dirList,
-                                          listGet.dirListNum, (uint32_t)(uintptr_t)setBuf, 0,
+                                          dirCount, (uint32_t)(uintptr_t)setBuf, 0,
                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
     (void)listSet;
 
     if (cbResult.result < 0) {
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
+    }
+    /* OK_LAST: the title only wanted the listing (as in savedata_fixed). */
+    if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) {
+        free(dirList);
+        return CELL_OK;
     }
     if (!selectedDir[0] && dirCount > 0)
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);

@@ -14,6 +14,7 @@
 #include "np_psnr.h"
 #include "../system/cellSysutil.h"
 #include "../filesystem/edat.h"
+#include "../filesystem/cellFs.h"
 
 
 /* ---------------------------------------------------------------------------
@@ -417,8 +418,14 @@ static s32 np_drm_is_available(const u8* k_licensee, const char* drm_path)
     const char* path = GUEST_PTR(drm_path, const char*);
     /* A NULL klicensee is legal for content that needs none; nothing to record. */
     if (k) edat_add_klicensee(k);
-    fprintf(stderr, "[sceNp] DRM availability check: %s\n", path ? path : "(null)");
-    return CELL_OK;
+    /* An EDAT that will not decrypt has no licence here. Saying so lets the title
+     * fall back to its disc data instead of parsing the ciphertext. */
+    char host[1024], dec[1040];
+    const int locked = path && cellfs_translate_path(path, host, sizeof host) == 0 &&
+                       edat_is_npd(host) && edat_resolve(host, dec, sizeof dec) == host;
+    fprintf(stderr, "[sceNp] DRM availability check: %s%s\n", path ? path : "(null)",
+            locked ? " (no licence)" : "");
+    return locked ? (s32)SCE_NP_DRM_ERROR_LICENSE_NOT_FOUND : CELL_OK;
 }
 
 s32 sceNpDrmIsAvailable(const u8* k_licensee, const char* drm_path)

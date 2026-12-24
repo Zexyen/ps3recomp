@@ -129,6 +129,12 @@ typedef struct {
     int guest_dirty;        /* rendered since guest memory last got a copy   */
     u64 guest_hash;         /* guest bytes under a small VRAM surface when it became dirty */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
+    /* What this address showed before it was given a new layout. The first draw
+     * into the new one may still read it (a blur chain in one buffer), as RSX
+     * would; the first write to the new surface retires it. */
+    u32 prev, prev_w, prev_h, prev_pitch;
+    rsx_be_format prev_fmt;
+    u64 prev_serial;
 } eng_surface;
 
 typedef struct {
@@ -1039,6 +1045,12 @@ static int eng_surface_small_vram(const eng_surface* s)
     return s->location == 0u && s->w <= 256u && s->h <= 256u;
 }
 
+static void eng_surface_drop_prev(eng_surface* s)
+{
+    if (s->prev) g.be->color_target_release(g.be->user, s->prev);
+    s->prev = 0;
+}
+
 static u32 eng_surface_get_ex(u32 location, u32 offset, u32 want_w, u32 want_h,
                               rsx_be_format want_fmt, u32 pitch, u32 aa_grid,
                               int scale_mode)
@@ -1121,7 +1133,15 @@ static u32 eng_surface_get_ex(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->feedback_pass = 0;
     if (s->handle && s->guest_dirty && (s->location == 1u || eng_surface_small_vram(s)))
         eng_surface_store(slot, eng_surface_small_vram(s));
-    if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+    if (s->handle && s->color_serial && s->location == location && s->offset == offset) {
+        eng_surface_drop_prev(s);
+        s->prev = s->handle; s->prev_fmt = s->fmt;
+        s->prev_w = s->w; s->prev_h = s->h; s->prev_pitch = s->pitch;
+        s->prev_serial = s->color_serial;
+    } else {
+        if (s->location != location || s->offset != offset) eng_surface_drop_prev(s);
+        if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+    }
     s->location = location; s->offset = offset;
     s->w = want_w; s->h = want_h;
     s->phys_w = phys_w; s->phys_h = phys_h; s->scaled = (u8)scaled;
@@ -2271,6 +2291,7 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
     for (u32 i = 0; i < n_targets; i++) {
         eng_surface* s = &g.surfaces[targets[i]];
         s->color_serial = serial;
+        eng_surface_drop_prev(s);
         if (!s->guest_dirty && eng_surface_small_vram(s)) s->guest_hash = eng_surface_guest_hash(s);
         s->guest_dirty = 1;
     }
@@ -4010,6 +4031,20 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             sampled = (int)i;
             break;
         }
+        u64 color_serial = surface_at >= 0 ? g.surfaces[surface_at].color_serial : 0;
+        u32 prev = 0;
+        if (own && g.surfaces[surface_at].prev) {
+            const eng_surface* s = &g.surfaces[surface_at];
+            eng_surface was;
+            memset(&was, 0, sizeof was);
+            was.fmt = s->prev_fmt; was.w = s->prev_w; was.h = s->prev_h; was.pitch = s->prev_pitch;
+            rsx_dsp_surface sf;
+            rsx_dsp_get_surface(&g.rsx, &sf);
+            if (eng_color_feedback_compatible(&was, &t, &sf)) {
+                prev = s->prev;
+                color_serial = s->prev_serial;
+            }
+        }
         /* The depth at this address, when it was written after any colour
          * there: a depth-only pass names its zeta as a colour target too. */
         int zsrc = -1;
@@ -4017,7 +4052,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             const eng_zdepth* z = &g.zdepths[i];
             if (z->location != t.location || z->offset != t.offset || !z->depth_serial)
                 continue;
-            if (surface_at < 0 || z->depth_serial > g.surfaces[surface_at].color_serial) {
+            if (surface_at < 0 || z->depth_serial > color_serial) {
                 zsrc = (int)i;
                 g.zdepths[i].last_use = g.frames;
             }
@@ -4039,6 +4074,12 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
                 continue;
             }
+        }
+        if (prev && zsrc < 0) {
+            const u32 view = g.be->surface_view
+                ? g.be->surface_view(g.be->user, prev, t.remap & 0xFFFFu, t.format) : 0;
+            textures[u] = view ? view : prev;
+            continue;
         }
         if (own && zsrc < 0 && g.be->color_snapshot) {
             eng_surface* s = &g.surfaces[surface_at];
@@ -5245,6 +5286,7 @@ void rsx_draw_engine_shutdown(void)
         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
     for (u32 i = 0; i < g.n_surfaces; i++) {
         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
+        eng_surface_drop_prev(&g.surfaces[i]);
         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
     }
     for (u32 i = 0; i < g.n_zdepths; i++) {

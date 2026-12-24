@@ -18,6 +18,7 @@
 s32 sceNpDrmIsAvailable(const u8* k_licensee, const char* drm_path);
 s32 sceNpDrmIsAvailable2(const u8* k_licensee, const char* drm_path);
 extern uint8_t* vm_base;
+extern const char* test_edat_host;
 
 #define BLOCK  0x400u
 #define FSIZE  2500u          /* 3 blocks, the last 452 bytes */
@@ -117,14 +118,15 @@ int main(int argc, char** argv)
     memcpy(vm_base + other_ea, OTHER, 16);
     strcpy((char*)vm_base + path_ea, "/dev_hdd0/game/TEST00000/USRDIR/data.edat");
 
+    test_edat_host = in;
     int rc = edat_decrypt_file(in, out);
     snprintf(what, sizeof what, "no klicensee from the guest: -6 (got %d)", rc);
     check(rc == -6, what);
 
     s32 r = sceNpDrmIsAvailable2((const u8*)(uintptr_t)other_ea,
                                  (const char*)(uintptr_t)path_ea);
-    snprintf(what, sizeof what, "sceNpDrmIsAvailable2(other key) = %d", r);
-    check(r == 0, what);
+    snprintf(what, sizeof what, "sceNpDrmIsAvailable2(other key): no licence (got 0x%08X)", (unsigned)r);
+    check(r == (s32)0x80029521, what);
     rc = edat_decrypt_file(in, out);
     snprintf(what, sizeof what, "a key that does not verify dev_hash is not used: -6 (got %d)", rc);
     check(rc == -6, what);
