@@ -11,17 +11,18 @@ static LONG InterlockedExchange(volatile LONG* value, LONG replacement)
 { LONG old = *value; *value = replacement; return old; }
 static void Sleep(unsigned ms) { (void)ms; }
 uint8_t* vm_base;
-uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
 static unsigned dispatches;
 static const uint8_t* dispatched_image;
-static uint32_t dispatched_size, dispatched_context;
+static uint32_t dispatched_size, dispatched_context, dispatched_taskset, dispatched_taskid;
 /* The scheduler updates the taskset's bitset line under the lock-line lock;
  * single-threaded here, so the lock and the coherency note are no-ops. */
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
-static int spu_workload_dispatch_async(const uint8_t* image, uint32_t size, uint32_t context)
+static int spu_workload_dispatch_async_for_task(const uint8_t* image, uint32_t size, uint32_t context,
+                                                uint32_t taskset_ea, uint32_t taskid)
 {
+    dispatched_taskset = taskset_ea; dispatched_taskid = taskid;
     dispatches++; dispatched_image = image; dispatched_size = size;
     dispatched_context = context; return 1;
 }
@@ -44,7 +45,7 @@ static void setup(uint32_t flags, int pending)
     memset(vm_base, 0, 0x400000); memset(s_ts_run, 0, sizeof(s_ts_run));
     s_ts_lock = 0; dispatches = 0; dispatched_image = NULL;
     dispatched_size = dispatched_context = 0;
-    g_ydkj_real_taskset_ea = g_ydkj_real_taskid = 0;
+    dispatched_taskset = 0; dispatched_taskid = ~0u;
     uint8_t* image = vm_base + ELF;
     memcpy(image, "\177ELF", 4); image[4] = 1; image[5] = 2; image[6] = 1;
     be16(image + 0x10, 2); be16(image + 0x12, 23); be32(image + 0x14, 1);
@@ -71,7 +72,7 @@ int main(void)
         CHECK(dispatched_image == vm_base + ELF, "dispatch uses ELF base, not tagged address");
         CHECK(dispatched_size == 100, "real parser receives synthetic ELF header");
         CHECK(dispatched_context == CONTEXT, "context argument is preserved");
-        CHECK(g_ydkj_real_taskset_ea == TASKSET && g_ydkj_real_taskid == 0,
+        CHECK(dispatched_taskset == TASKSET && dispatched_taskid == 0,
               "requeued task keeps its taskset and slot identity");
         CHECK(memcmp(before, vm_base + TASKSET + 0x80, sizeof(before)) == 0,
               "TaskInfo flags and all other metadata remain unchanged");

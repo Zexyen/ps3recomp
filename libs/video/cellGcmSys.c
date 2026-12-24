@@ -1232,9 +1232,10 @@ static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acqui
 static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
 static _Atomic int s_fifo_parked = 0; /* cross-thread hint: walker is parked on a JTS hole */
 static int s_report_hold_pass = 0;    /* this drain stopped on a held GET_REPORT */
-/* The park the walker is waiting on (0 = none), the `put` it saw there, and
+/* The park the walker is waiting on (0 is a real offset: a ring may start with one), the `put` it saw there, and
  * since when it has stood with that put: the jump-park grace in the walker. */
-static u32 park_off, park_put;
+#define PARK_NONE 0xFFFFFFFFu
+static u32 park_off = PARK_NONE, park_put;
 static unsigned long long park_since, park_first_since;
 /* Backlog past which the drain stops honouring one-flip-per-tick and
  * catches up instead. Sized well above a frame's command list so a
@@ -2864,8 +2865,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * commands the title was about to link in. */
         u32 jump_tgt = 0;
         const int is_jump = gcm_fifo_jump_target(w, &jump_tgt);
-        if (park_off && (s_fifo_getoff != park_off || !is_jump || jump_tgt != park_off)) {
-            park_off = 0;
+        if (park_off != PARK_NONE && (s_fifo_getoff != park_off || !is_jump || jump_tgt != park_off)) {
+            park_off = PARK_NONE;
             atomic_store_explicit(&s_fifo_parked, 0, memory_order_relaxed);
         }
 
@@ -2972,7 +2973,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                            * resync, which would then jump over the
                            * commands it just wrote. */
                           vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
-                          park_off = 0;
+                          park_off = PARK_NONE;
                           gcm_fifo_dump_around(s_fifo_getoff);
                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                       }

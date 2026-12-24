@@ -74,7 +74,9 @@ class Pipeline(unittest.TestCase):
                             channels.index('/* Which image registered')]
         # SPU_TLS is defined earlier in spu_channels.c, outside the extracted block.
         tls = '#if defined(_MSC_VER)\n#define SPU_TLS __declspec(thread)\n#else\n#define SPU_TLS __thread\n#endif\n'
-        (self.root / 'registry.c').write_text('#include "spu_context.h"\n#include <stdio.h>\n' + tls + channels)
+        # spu_interp.c owns the lifted-page bitmap the registry fills.
+        pages = 'uint64_t g_spu_lifted_pages[4];\nuint32_t g_spu_lifted_pages_active;\n'
+        (self.root / 'registry.c').write_text('#include "spu_context.h"\n#include <stdio.h>\n' + tls + pages + channels)
         return runtime
 
     def test_exact_dedup_and_same_address_isolation(self):
