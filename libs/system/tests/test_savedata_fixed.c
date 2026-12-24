@@ -112,6 +112,15 @@ int main(void)
     assert(ctx.gpr[3] == CELL_OK && fixed_calls == 7 && stat_calls == 2);
     assert(cellSaveDataListAutoLoad(0, 3, (void*)0x100, (void*)0x200,
            (void*)0x800, (void*)0x900, NULL, 0, (void*)0xCAFE) == CELL_SAVEDATA_ERROR_PARAM);
+    /* List variants: OK_LAST ends the call after the listing, without funcStat. */
+    vm_write32(0x200 + 32, 48); vm_write32(0x200 + 36, 0x110000);
+    for (mode = 1; mode <= 4; mode += 3) {
+        assert(cellSaveDataListLoad2(0, (void*)0x100, (void*)0x200, (void*)0x800,
+                                   (void*)0x900, NULL, 0, (void*)0xCAFE) == CELL_OK);
+        assert(cellSaveDataListSave2(0, (void*)0x100, (void*)0x200, (void*)0x800,
+                                   (void*)0x900, NULL, 0, (void*)0xCAFE) == CELL_OK);
+    }
+    assert(fixed_calls == 11 && stat_calls == 2);
     snprintf(path, sizeof(path), "%s/TEST00001/PARAM.SFO", root); remove(path);
     snprintf(path, sizeof(path), "%s/TEST00002/PARAM.SFO", root); remove(path);
     snprintf(path, sizeof(path), "%s/TEST00001", root); assert(rmdir(path) == 0);
