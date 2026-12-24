@@ -17,3 +17,6 @@ int np_psnr_enabled(void) { return 0; }
 const char* np_psnr_online_id(void) { return "PS3Player"; }
 s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8]) { (void)opd; (void)args; return 0; }
 void edat_add_klicensee(const uint8_t klic[16]) { (void)klic; }   /* sceNpDrmIsAvailable (#274) */
+int edat_is_npd(const char* p) { (void)p; return 0; }
+const char* edat_resolve(const char* p, char* b, size_t n) { (void)b; (void)n; return p; }
+int cellfs_translate_path(const char* p, char* b, size_t n) { (void)p; (void)b; (void)n; return -1; }

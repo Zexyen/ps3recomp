@@ -314,11 +314,25 @@ extern "C" FILE* ppu_cellfs_file_for_fd(int fd)
     return fd_file(fd);
 }
 
+/* A port may answer 1 to make cellFsOpen report a file as absent. */
+#ifdef _MSC_VER
+extern "C" int ps3_fs_hide_path_absent(const char* guest) { (void)guest; return 0; }
+extern "C" int ps3_fs_hide_path(const char* guest);
+#  ifdef _M_IX86
+#    pragma comment(linker, "/alternatename:_ps3_fs_hide_path=_ps3_fs_hide_path_absent")
+#  else
+#    pragma comment(linker, "/alternatename:ps3_fs_hide_path=ps3_fs_hide_path_absent")
+#  endif
+#else
+extern "C" __attribute__((weak)) int ps3_fs_hide_path(const char* guest) { (void)guest; return 0; }
+#endif
+
 /* ---- handlers ---- */
 static void cellFsOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    if (ps3_fs_hide_path(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
